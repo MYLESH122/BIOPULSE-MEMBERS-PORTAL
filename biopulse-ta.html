@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="ta">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BioPulse — Engineering a Healthier Tomorrow</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+  <!-- Supabase JS Client (Direct CDN - No npm/build needed) -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --accent: #0d9488;
+      --accent-light: #14b8a6;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --border: #334155;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Inter', sans-serif; }
+    body { background: var(--bg); color: var(--text); line-height: 1.6; }
+    h1, h2, h3, .brand { font-family: 'Plus Jakarta Sans', sans-serif; }
+    header {
+      position: sticky; top: 0; z-index: 50;
+      background: rgba(15, 23, 42, 0.9); backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 1rem 2rem; display: flex; justify-content: space-between; align-items: center;
+    }
+    .brand { font-size: 1.4rem; font-weight: 800; color: var(--accent-light); text-decoration: none; }
+    nav a, nav button {
+      color: var(--text); text-decoration: none; margin-left: 1.25rem; font-size: 0.95rem;
+      background: none; border: none; cursor: pointer; font-weight: 500;
+    }
+    nav a:hover, nav button:hover { color: var(--accent-light); }
+    .container { max-width: 1120px; margin: 0 auto; padding: 3rem 1.5rem; }
+    .hero { text-align: center; padding: 4.5rem 1rem 3rem; }
+    .hero h1 { font-size: 2.8rem; line-height: 1.2; margin-bottom: 1rem; }
+    .hero p { color: var(--muted); max-width: 650px; margin: 0 auto 2rem; font-size: 1.1rem; }
+    .badge {
+      display: inline-block; padding: 0.35rem 0.9rem; border-radius: 999px;
+      background: rgba(13, 148, 136, 0.15); color: var(--accent-light);
+      font-size: 0.8rem; font-weight: 600; margin-bottom: 1rem; border: 1px solid rgba(20, 184, 166, 0.3);
+    }
+    .btn {
+      background: var(--accent); color: #fff; border: none; padding: 0.7rem 1.4rem;
+      border-radius: 8px; font-weight: 600; cursor: pointer; transition: 0.2s;
+    }
+    .btn:hover { background: var(--accent-light); }
+    .btn-outline { background: transparent; border: 1px solid var(--border); color: var(--text); }
+    .btn-danger { background: var(--danger); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 1.5rem; margin-top: 1.5rem; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 1.5rem; transition: transform 0.2s;
+    }
+    .card:hover { transform: translateY(-3px); border-color: var(--accent); }
+    .card h3 { margin-bottom: 0.4rem; color: #fff; }
+    .card .role { color: var(--accent-light); font-size: 0.85rem; font-weight: 600; margin-bottom: 0.6rem; }
+    .card p { color: var(--muted); font-size: 0.92rem; }
+    .status-bar {
+      position: fixed; bottom: 16px; right: 16px; padding: 0.6rem 1rem; border-radius: 8px;
+      background: var(--surface); border: 1px solid var(--border); font-size: 0.82rem;
+      display: flex; align-items: center; gap: 0.5rem; z-index: 60;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; }
+    .dot.live { background: #10b981; }
+    /* Modal */
+    .modal-bg {
+      display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.75);
+      z-index: 100; justify-content: center; align-items: center; padding: 1rem;
+    }
+    .modal-bg.open { display: flex; }
+    .modal {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+      width: 100%; max-width: 680px; max-height: 90vh; overflow-y: auto; padding: 1.75rem;
+    }
+    .modal h2 { margin-bottom: 1rem; }
+    input, textarea, select {
+      width: 100%; padding: 0.65rem 0.85rem; margin-bottom: 0.85rem;
+      border-radius: 8px; border: 1px solid var(--border);
+      background: #0f172a; color: #fff; font-size: 0.92rem;
+    }
+    .row { display: flex; gap: 0.75rem; }
+    .admin-item {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 0.75rem; background: #0f172a; border-radius: 8px; margin-bottom: 0.5rem;
+      border: 1px solid var(--border);
+    }
+    footer {
+      border-top: 1px solid var(--border); text-align: center; padding: 2rem; color: var(--muted); font-size: 0.9rem;
+    }
+    .tabs { display: flex; gap: 0.5rem; margin-bottom: 1rem; }
+    .tab-btn { padding: 0.5rem 1rem; border-radius: 8px; border: 1px solid var(--border); background: #0f172a; color: var(--muted); cursor: pointer; }
+    .tab-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  </style>
+</head>
+<body>
+
+  <header>
+    <a href="#" class="brand">BioPulse</a>
+    <nav>
+      <a href="#projects">Projects</a>
+      <a href="#team">Team</a>
+      <a href="#contact">Contact</a>
+      <button class="btn" onclick="openAdmin()">Admin Portal</button>
+    </nav>
+  </header>
+
+  <section class="hero">
+    <div class="badge">Healthcare • AI • Biomedical Innovation</div>
+    <h1>Engineering a Healthier Tomorrow</h1>
+    <p>BioPulse is a student-led deep-tech initiative building accessible AI and healthcare solutions from Erode, Tamil Nadu.</p>
+    <a href="#projects" class="btn">Explore Innovations</a>
+  </section>
+
+  <section id="projects" class="container">
+    <h2>Our Projects & Innovations</h2>
+    <div id="projects-grid" class="grid"></div>
+  </section>
+
+  <section id="team" class="container">
+    <h2>Leadership & Team</h2>
+    <div id="team-grid" class="grid"></div>
+  </section>
+
+  <section id="contact" class="container">
+    <div class="card" style="text-align:center;">
+      <h2>Contact BioPulse</h2>
+      <p style="margin:0.75rem 0;">Erode, Tamil Nadu, India • biopulse23112026@gmail.com • @bio__pulse</p>
+      <a href="mailto:biopulse23112026@gmail.com" class="btn">Send Email</a>
+    </div>
+  </section>
+
+  <footer>
+    © 2026 BioPulse Healthcare & AI. Powered by Supabase Real-Time Sync.
+  </footer>
+
+  <!-- Live Sync Status Indicator -->
+  <div class="status-bar">
+    <div id="sync-dot" class="dot"></div>
+    <span id="sync-text">Connecting...</span>
+  </div>
+
+  <!-- Admin Portal Modal -->
+  <div id="admin-modal" class="modal-bg">
+    <div class="modal">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem;">
+        <h2>BioPulse Admin Portal</h2>
+        <button class="btn btn-outline" onclick="closeAdmin()">Close</button>
+      </div>
+
+      <!-- Login Section -->
+      <div id="admin-login">
+        <p style="color:var(--muted);font-size:0.9rem;margin-bottom:1rem;">Admin password enter செய்து உள்ளே செல்லவும் (மாற்றங்கள் அனைவருக்கும் நேரடியாகத் தெரியும்).</p>
+        <input type="password" id="admin-pass" placeholder="Admin Password (Default: biopulse2026)" />
+        <button class="btn" onclick="loginAdmin()">Login</button>
+      </div>
+
+      <!-- Dashboard Section -->
+      <div id="admin-dashboard" style="display:none;">
+        <div class="tabs">
+          <button class="tab-btn active" onclick="switchTab('projects')">Projects</button>
+          <button class="tab-btn" onclick="switchTab('team')">Team</button>
+        </div>
+
+        <!-- Projects Tab -->
+        <div id="tab-projects">
+          <input type="text" id="p-title" placeholder="Project Title (e.g., Red Lens AI)" />
+          <input type="text" id="p-tag" placeholder="Tag / Award (e.g., 1st Prize)" />
+          <textarea id="p-desc" rows="2" placeholder="Project Description"></textarea>
+          <button class="btn" onclick="addProject()">+ Add Project (Live for All)</button>
+          <div id="admin-projects-list" style="margin-top:1rem;"></div>
+        </div>
+
+        <!-- Team Tab -->
+        <div id="tab-team" style="display:none;">
+          <input type="text" id="t-name" placeholder="Member Name" />
+          <input type="text" id="t-role" placeholder="Role (e.g., CEO / Founder)" />
+          <textarea id="t-bio" rows="2" placeholder="Short Bio"></textarea>
+          <button class="btn" onclick="addMember()">+ Add Member (Live for All)</button>
+          <div id="admin-team-list" style="margin-top:1rem;"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // 1. SUPABASE CONFIGURATION (இங்கே உங்கள் Supabase URL & Anon Key போடவும்)
+    // =========================================================================
+    const SUPABASE_URL = "YOUR_SUPABASE_URL_HERE";       // எ.கா: https://xyz.supabase.co
+    const SUPABASE_ANON_KEY = "YOUR_SUPABASE_ANON_KEY";  // உங்கள் anon public key
+    const ADMIN_PASSWORD = "biopulse2026";               // தேவையானால் மாற்றிக்கொள்ளவும்
+
+    const isSupabaseConfigured =
+      SUPABASE_URL.startsWith("https://") &&
+      SUPABASE_ANON_KEY.length > 20 &&
+      !SUPABASE_URL.includes("YOUR_SUPABASE");
+
+    const sb = isSupabaseConfigured ? supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
+
+    // Default fallback data (Supabase இல்லையென்றால் மட்டும் காட்டப்படும்)
+    let state = {
+      projects: [
+        { id: "1", title: "Red Lens AI", tag: "1st Prize - SVHEC", description: "AI-powered non-invasive anaemia screening innovation." },
+        { id: "2", title: "Waste2Watt AI", tag: "2nd Prize - SVHEC", description: "Smart waste segregation and waste-to-energy recovery system." },
+        { id: "3", title: "Smart Ambulance", tag: "2nd Prize - Sakthi", description: "Rapid response system for emergency healthcare." }
+      ],
+      team: [
+        { id: "1", name: "Sankaralingam MB", role: "Founder & Chairman", bio: "Vision and strategic leadership at BioPulse." },
+        { id: "2", name: "Sharan M", role: "Founder & Co-Chairman", bio: "Operations and biomedical engineering innovation." },
+        { id: "3", name: "Mylesh S", role: "CEO", bio: "AI, product strategy, and technology execution." }
+      ]
+    };
+
+    function setStatus(live, msg) {
+      document.getElementById("sync-dot").className = live ? "dot live" : "dot";
+      document.getElementById("sync-text").textContent = msg;
+    }
+
+    // Load data from Supabase (Shared across ALL users)
+    async function loadData() {
+      if (!sb) {
+        const saved = localStorage.getItem("biopulse_local_fallback");
+        if (saved) state = JSON.parse(saved);
+        setStatus(false, "Local Preview Mode (Add Supabase keys for global sync)");
+        renderAll();
+        return;
+      }
+
+      try {
+        const [pRes, tRes] = await Promise.all([
+          sb.from("biopulse_projects").select("*").order("created_at", { ascending: false }),
+          sb.from("biopulse_team").select("*").order("created_at", { ascending: true })
+        ]);
+        if (pRes.error) throw pRes.error;
+        if (tRes.error) throw tRes.error;
+        state.projects = pRes.data || [];
+        state.team = tRes.data || [];
+        setStatus(true, "Live Cloud Sync (Supabase)");
+        renderAll();
+      } catch (err) {
+        console.error(err);
+        setStatus(false, "Supabase Error: " + (err.message || "Check RLS/Tables"));
+        renderAll();
+      }
+    }
+
+    // Real-time subscription: ஒரு user மாற்றினால் மற்ற எல்லா user-க்கும் உடனே refresh ஆகும்
+    function subscribeRealtime() {
+      if (!sb) return;
+      sb.channel("biopulse-live")
+        .on("postgres_changes", { event: "*", schema: "public", table: "biopulse_projects" }, loadData)
+        .on("postgres_changes", { event: "*", schema: "public", table: "biopulse_team" }, loadData)
+        .subscribe();
+    }
+
+    function escapeHtml(str) {
+      return String(str || "").replace(/[&<>"']/g, m => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[m]));
+    }
+
+    function renderAll() {
+      document.getElementById("projects-grid").innerHTML = state.projects.map(p => `
+        <div class="card">
+          <div class="role">${escapeHtml(p.tag)}</div>
+          <h3>${escapeHtml(p.title)}</h3>
+          <p>${escapeHtml(p.description)}</p>
+        </div>
+      `).join("");
+
+      document.getElementById("team-grid").innerHTML = state.team.map(t => `
+        <div class="card">
+          <div class="role">${escapeHtml(t.role)}</div>
+          <h3>${escapeHtml(t.name)}</h3>
+          <p>${escapeHtml(t.bio)}</p>
+        </div>
+      `).join("");
+
+      document.getElementById("admin-projects-list").innerHTML = state.projects.map(p => `
+        <div class="admin-item">
+          <div><strong>${escapeHtml(p.title)}</strong> <span style="color:var(--muted);font-size:0.85rem;">(${escapeHtml(p.tag)})</span></div>
+          <button class="btn btn-danger" style="padding:0.35rem 0.7rem;font-size:0.8rem;" onclick="deleteProject('${p.id}')">Delete</button>
+        </div>
+      `).join("");
+
+      document.getElementById("admin-team-list").innerHTML = state.team.map(t => `
+        <div class="admin-item">
+          <div><strong>${escapeHtml(t.name)}</strong> <span style="color:var(--muted);font-size:0.85rem;">(${escapeHtml(t.role)})</span></div>
+          <button class="btn btn-danger" style="padding:0.35rem 0.7rem;font-size:0.8rem;" onclick="deleteMember('${t.id}')">Delete</button>
+        </div>
+      `).join("");
+    }
+
+    async function addProject() {
+      const title = document.getElementById("p-title").value.trim();
+      const tag = document.getElementById("p-tag").value.trim() || "Innovation";
+      const description = document.getElementById("p-desc").value.trim();
+      if (!title) return alert("Project title enter செய்யவும்.");
+
+      if (sb) {
+        const { error } = await sb.from("biopulse_projects").insert([{ title, tag, description }]);
+        if (error) return alert("Error: " + error.message);
+      } else {
+        state.projects.unshift({ id: String(Date.now()), title, tag, description });
+        localStorage.setItem("biopulse_local_fallback", JSON.stringify(state));
+      }
+      document.getElementById("p-title").value = "";
+      document.getElementById("p-tag").value = "";
+      document.getElementById("p-desc").value = "";
+      loadData();
+    }
+
+    async function deleteProject(id) {
+      if (sb) {
+        const { error } = await sb.from("biopulse_projects").delete().eq("id", id);
+        if (error) return alert("Error: " + error.message);
+      } else {
+        state.projects = state.projects.filter(p => p.id !== id);
+        localStorage.setItem("biopulse_local_fallback", JSON.stringify(state));
+      }
+      loadData();
+    }
+
+    async function addMember() {
+      const name = document.getElementById("t-name").value.trim();
+      const role = document.getElementById("t-role").value.trim() || "Member";
+      const bio = document.getElementById("t-bio").value.trim();
+      if (!name) return alert("Member name enter செய்யவும்.");
+
+      if (sb) {
+        const { error } = await sb.from("biopulse_team").insert([{ name, role, bio }]);
+        if (error) return alert("Error: " + error.message);
+      } else {
+        state.team.push({ id: String(Date.now()), name, role, bio });
+        localStorage.setItem("biopulse_local_fallback", JSON.stringify(state));
+      }
+      document.getElementById("t-name").value = "";
+      document.getElementById("t-role").value = "";
+      document.getElementById("t-bio").value = "";
+      loadData();
+    }
+
+    async function deleteMember(id) {
+      if (sb) {
+        const { error } = await sb.from("biopulse_team").delete().eq("id", id);
+        if (error) return alert("Error: " + error.message);
+      } else {
+        state.team = state.team.filter(t => t.id !== id);
+        localStorage.setItem("biopulse_local_fallback", JSON.stringify(state));
+      }
+      loadData();
+    }
+
+    function openAdmin() { document.getElementById("admin-modal").classList.add("open"); }
+    function closeAdmin() { document.getElementById("admin-modal").classList.remove("open"); }
+    function loginAdmin() {
+      if (document.getElementById("admin-pass").value === ADMIN_PASSWORD) {
+        document.getElementById("admin-login").style.display = "none";
+        document.getElementById("admin-dashboard").style.display = "block";
+      } else {
+        alert("Wrong password!");
+      }
+    }
+    function switchTab(tab) {
+      document.getElementById("tab-projects").style.display = tab === "projects" ? "block" : "none";
+      document.getElementById("tab-team").style.display = tab === "team" ? "block" : "none";
+      document.querySelectorAll(".tab-btn").forEach((b, i) => {
+        b.classList.toggle("active", (i === 0 && tab === "projects") || (i === 1 && tab === "team"));
+      });
+    }
+
+    loadData();
+    subscribeRealtime();
+  </script>
+</body>
+</html>

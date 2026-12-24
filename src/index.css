@@ -1,0 +1,29 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bp-blue: #164a75;
+  --color-bp-green: #48a583;
+  --color-bp-coral: #d9786c;
+  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Inter", system-ui, sans-serif;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: var(--font-sans);
+  }
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-display);
+  }
+}
+
+.bp-gradient {
+  background: linear-gradient(135deg, #164a75 0%, #48a583 100%);
+}
+
+.bp-gradient-text {
+  background: linear-gradient(135deg, #164a75 0%, #48a583 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}

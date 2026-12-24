@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BioPulse — Pulse of Innovation, Future of Technology</title>
+    <script>
+      (function () {
+        function showCrashFallback(msg) {
+          try {
+            if (document.getElementById('biopulse-crash-fallback')) return;
+            var root = document.getElementById('root');
+            if (root && root.childElementCount > 0) return;
+            var box = document.createElement('div');
+            box.id = 'biopulse-crash-fallback';
+            box.style.cssText =
+              'font-family:system-ui,-apple-system,sans-serif;max-width:460px;margin:64px auto;padding:24px;border:1px solid #e2e8f0;border-radius:20px;background:#ffffff;color:#0f172a;box-shadow:0 12px 30px rgba(15,23,42,0.08);text-align:center;';
+            box.innerHTML =
+              '<h2 style="margin:0 0 8px;font-size:18px;font-weight:800;color:#0f172a;">BioPulse Portal Recovery</h2>' +
+              '<p style="margin:0 0 14px;font-size:13px;color:#475569;">A startup error occurred while loading the portal.</p>' +
+              '<pre style="text-align:left;font-size:11px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:10px;overflow:auto;max-height:140px;color:#b91c1c;margin:0 0 16px;">' +
+              String(msg || 'Unknown error').replace(/</g, '&lt;') +
+              '</pre>' +
+              '<button id="biopulse-reset-btn" style="background:#0d9488;color:#ffffff;border:none;border-radius:12px;padding:10px 18px;font-size:13px;font-weight:700;cursor:pointer;">Reset State &amp; Reload</button>';
+            (document.body || document.documentElement).appendChild(box);
+            var btn = document.getElementById('biopulse-reset-btn');
+            if (btn) {
+              btn.onclick = function () {
+                try {
+                  for (var i = localStorage.length - 1; i >= 0; i--) {
+                    var k = localStorage.key(i);
+                    if (k && k.indexOf('biopulse_') === 0) localStorage.removeItem(k);
+                  }
+                } catch (e) {}
+                location.reload();
+              };
+            }
+          } catch (e) {}
+        }
+        window.onerror = function (message, _source, _lineno, _colno, error) {
+          showCrashFallback((error && error.message) || message);
+          return false;
+        };
+        window.addEventListener('unhandledrejection', function (event) {
+          var reason = event && event.reason;
+          showCrashFallback((reason && reason.message) || String(reason || 'Unhandled promise rejection'));
+        });
+      })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-white text-slate-900 antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
