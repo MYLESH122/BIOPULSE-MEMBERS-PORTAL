@@ -1,7 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Users, BadgeCheck, UserPlus } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { db, isFirebaseConfigured } from '../lib/firebase-config';
+import {
+  collection,
+  getDocs,
+  mapUserDocToMember,
+  query,
+  where,
+} from '../lib/firebaseService';
 import { demoStore } from '../lib/localDemoStore';
 import type { Member } from '../types/database';
 
@@ -11,21 +18,24 @@ export const TeamPage: React.FC = () => {
   const [deptFilter, setDeptFilter] = useState('All');
 
   useEffect(() => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setMembers(demoStore.getMembers().filter((m) => m.is_active));
       setLoading(false);
       return;
     }
 
-    supabase
-      .from('members')
-      .select('id, member_code, name, designation, department, photo_url, bio, join_request_id, is_active, created_at, updated_at')
-      .eq('is_active', true)
-      .order('created_at', { ascending: true })
-      .then(({ data }) => {
-        if (data) setMembers(data as Member[]);
+    getDocs(
+      query(
+        collection(db, 'users'),
+        where('status', '==', 'approved'),
+        where('is_active', '==', true)
+      )
+    )
+      .then((snap) => {
+        setMembers(snap.docs.map((d) => mapUserDocToMember(d.id, d.data())));
         setLoading(false);
-      });
+      })
+      .catch(() => setLoading(false));
   }, []);
 
   const departments = ['All', ...Array.from(new Set(members.map((m) => m.department)))];

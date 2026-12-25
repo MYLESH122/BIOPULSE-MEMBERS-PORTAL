@@ -1,6 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Pencil, Trash2, X, Loader2 } from 'lucide-react';
-import { supabase } from '../../lib/supabase';
+import { db, isFirebaseConfigured } from '../../lib/firebase-config';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  orderBy,
+  query,
+  serverTimestamp,
+  toIsoString,
+  updateDoc,
+  uploadFileToStorage,
+} from '../../lib/firebaseService';
 import { demoStore, fileToDataUrl } from '../../lib/localDemoStore';
 import type { GalleryPhoto } from '../../types/database';
 
@@ -18,19 +31,29 @@ export const GalleryTab: React.FC = () => {
   const [saving, setSaving] = useState(false);
 
   const loadPhotos = async () => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setPhotos(demoStore.getGallery());
       setLoading(false);
       return;
     }
+
     setLoading(true);
-    const { data, error: err } = await supabase
-      .from('gallery_photos')
-      .select('*')
-      .order('created_at', { ascending: false });
-    if (err) setError(err.message);
-    if (data) setPhotos(data as GalleryPhoto[]);
-    setLoading(false);
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'gallery_photos'), orderBy('created_at', 'desc'))
+      );
+      setPhotos(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<GalleryPhoto, 'id'>),
+          created_at: toIsoString(d.data().created_at),
+        }))
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load gallery.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
@@ -65,7 +88,7 @@ export const GalleryTab: React.FC = () => {
     setSaving(true);
     setError(null);
     try {
-      if (!supabase) {
+      if (!isFirebaseConfigured || !db) {
         let imageUrl = editing?.image_url ?? '';
         if (file) {
           imageUrl = await fileToDataUrl(file);
@@ -85,32 +108,25 @@ export const GalleryTab: React.FC = () => {
       let imageUrl = editing?.image_url ?? '';
       if (file) {
         const ext = file.name.split('.').pop() || 'jpg';
-        const path = `gallery/${Date.now()}-${crypto.randomUUID()}.${ext}`;
-        const { error: upErr } = await supabase.storage.from('public-media').upload(path, file);
-        if (upErr) throw new Error(upErr.message);
-        const { data: pub } = supabase.storage.from('public-media').getPublicUrl(path);
-        imageUrl = pub.publicUrl;
+        const path = `public-media/gallery/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+        imageUrl = await uploadFileToStorage(path, file);
       }
 
       if (editing) {
-        const { error: updErr } = await supabase
-          .from('gallery_photos')
-          .update({
-            title: title.trim(),
-            category: category.trim(),
-            caption: caption.trim() || null,
-            image_url: imageUrl,
-          })
-          .eq('id', editing.id);
-        if (updErr) throw new Error(updErr.message);
-      } else {
-        const { error: insErr } = await supabase.from('gallery_photos').insert({
+        await updateDoc(doc(db, 'gallery_photos', editing.id), {
           title: title.trim(),
           category: category.trim(),
           caption: caption.trim() || null,
           image_url: imageUrl,
         });
-        if (insErr) throw new Error(insErr.message);
+      } else {
+        await addDoc(collection(db, 'gallery_photos'), {
+          title: title.trim(),
+          category: category.trim(),
+          caption: caption.trim() || null,
+          image_url: imageUrl,
+          created_at: serverTimestamp(),
+        });
       }
 
       setModalOpen(false);
@@ -124,14 +140,17 @@ export const GalleryTab: React.FC = () => {
 
   const handleDelete = async (p: GalleryPhoto) => {
     if (!window.confirm(`Delete photo "${p.title}"?`)) return;
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       demoStore.deleteGalleryPhoto(p.id);
       await loadPhotos();
       return;
     }
-    const { error: delErr } = await supabase.from('gallery_photos').delete().eq('id', p.id);
-    if (delErr) setError(delErr.message);
-    else await loadPhotos();
+    try {
+      await deleteDoc(doc(db, 'gallery_photos', p.id));
+      await loadPhotos();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete photo.');
+    }
   };
 
   return (

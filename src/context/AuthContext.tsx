@@ -1,11 +1,18 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import type { Session, User } from '@supabase/supabase-js';
-import { supabase } from '../lib/supabase';
+import {
+  signInWithEmailAndPassword,
+  signOut as firebaseSignOut,
+  sendPasswordResetEmail,
+  onAuthStateChanged,
+  type User,
+} from 'firebase/auth';
+import { doc, getDoc } from 'firebase/firestore';
+import { auth, db, isFirebaseConfigured } from '../lib/firebase-config';
+import { mapUserDocToMember } from '../lib/firebaseService';
 import { demoStore } from '../lib/localDemoStore';
 import type { AdminRole, AdminUser, Member } from '../types/database';
 
 interface AuthContextValue {
-  session: Session | null;
   user: User | null;
   adminProfile: AdminUser | null;
   memberProfile: Member | null;
@@ -22,8 +29,6 @@ interface AuthContextValue {
   clearPasswordRecovery: () => void;
   signOut: () => Promise<void>;
 }
-
-const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 const DEMO_PASSWORDS_KEY = 'biopulse_demo_admin_passwords';
 
@@ -52,82 +57,64 @@ function setDemoPassword(email: string, password: string): void {
   localStorage.setItem(DEMO_PASSWORDS_KEY, JSON.stringify(current));
 }
 
+const AuthContext = createContext<AuthContextValue | undefined>(undefined);
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [session, setSession] = useState<Session | null>(null);
+  const [user, setUser] = useState<User | null>(null);
   const [adminProfile, setAdminProfile] = useState<AdminUser | null>(null);
   const [memberProfile, setMemberProfile] = useState<Member | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [isPasswordRecovery, setIsPasswordRecovery] = useState<boolean>(false);
 
-  const fetchAdminProfile = async (userId: string) => {
-    if (!supabase) return null;
-    const { data, error } = await supabase
-      .from('admin_users')
-      .select('*')
-      .eq('id', userId)
-      .maybeSingle();
+  const resolveFirebaseProfiles = async (fbUser: User) => {
+    if (!db) return { admin: null, member: null, status: null as string | null };
 
-    if (error || !data) {
-      return null;
+    // Verify admin privileges strictly from Firebase Auth Custom Claims
+    const tokenResult = await fbUser.getIdTokenResult(true);
+    const isAdminClaim = tokenResult.claims?.isAdmin === true;
+    const claimRole = tokenResult.claims?.role as AdminRole | undefined;
+
+    const userSnap = await getDoc(doc(db, 'users', fbUser.uid));
+    const userData = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
+    const status = userData?.status ? String(userData.status) : null;
+
+    let admin: AdminUser | null = null;
+    if (isAdminClaim && claimRole && ['Founder', 'Co-Founder', 'CEO'].includes(claimRole)) {
+      admin = {
+        id: fbUser.uid,
+        email: fbUser.email || String(userData?.email || ''),
+        full_name: String(userData?.full_name || fbUser.displayName || claimRole),
+        role: claimRole,
+        created_at: new Date().toISOString(),
+      };
     }
-    return data as AdminUser;
-  };
 
-  const fetchMemberProfile = async (userId: string) => {
-    if (!supabase) return null;
-    const { data, error } = await supabase
-      .from('members')
-      .select('*')
-      .eq('user_id', userId)
-      .eq('is_active', true)
-      .maybeSingle();
-
-    if (error || !data) {
-      return null;
+    let member: Member | null = null;
+    if (!admin && userData && status === 'approved' && userData.is_active !== false) {
+      member = mapUserDocToMember(fbUser.uid, userData);
     }
-    return data as Member;
+
+    return { admin, member, status };
   };
 
   useEffect(() => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !auth) {
       setAdminProfile(demoStore.getAdmin());
       setMemberProfile(demoStore.getMemberSession());
       setLoading(false);
       return;
     }
 
-    let mounted = true;
-
-    supabase.auth.getSession().then(async ({ data }) => {
-      if (!mounted) return;
-      setSession(data.session);
-      if (data.session?.user) {
-        const [admin, member] = await Promise.all([
-          fetchAdminProfile(data.session.user.id),
-          fetchMemberProfile(data.session.user.id),
-        ]);
-        if (mounted) {
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      setUser(fbUser);
+      if (fbUser) {
+        try {
+          const { admin, member } = await resolveFirebaseProfiles(fbUser);
           setAdminProfile(admin);
           setMemberProfile(member);
-        }
-      }
-      if (mounted) setLoading(false);
-    });
-
-    const { data: listener } = supabase.auth.onAuthStateChange(async (event, newSession) => {
-      if (!mounted) return;
-      if (event === 'PASSWORD_RECOVERY') {
-        setIsPasswordRecovery(true);
-      }
-      setSession(newSession);
-      if (newSession?.user) {
-        const [admin, member] = await Promise.all([
-          fetchAdminProfile(newSession.user.id),
-          fetchMemberProfile(newSession.user.id),
-        ]);
-        if (mounted) {
-          setAdminProfile(admin);
-          setMemberProfile(member);
+        } catch {
+          setAdminProfile(null);
+          setMemberProfile(null);
         }
       } else {
         setAdminProfile(null);
@@ -136,14 +123,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setLoading(false);
     });
 
-    return () => {
-      mounted = false;
-      listener.subscription.unsubscribe();
-    };
+    return () => unsubscribe();
   }, []);
 
   const signIn = async (identifier: string, password: string): Promise<{ error: string | null }> => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !auth) {
       const normalized = identifier.trim().toLowerCase();
       const matched = DEMO_ROLE_MAP[normalized];
       const expectedPassword = matched
@@ -157,7 +141,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { error: null };
       }
 
-      // Check accepted Join applicants
       const memberAuth = demoStore.authenticateMember(identifier, password);
       if (memberAuth.status === 'ok') {
         if (memberAuth.isAdminRole) {
@@ -175,49 +158,41 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { error: 'Your join request is still pending admin approval.' };
       }
       if (memberAuth.status === 'rejected') {
-        return { error: 'Your join request was not approved.' };
+        return { error: 'Your join request was rejected.' };
       }
 
-      return {
-        error: 'Invalid username/email or password.',
-      };
+      return { error: 'Invalid username/email or password.' };
     }
 
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email: identifier.trim(),
-      password,
-    });
+    try {
+      const cred = await signInWithEmailAndPassword(auth, identifier.trim(), password);
+      const { admin, member, status } = await resolveFirebaseProfiles(cred.user);
 
-    if (error) {
-      return { error: error.message };
+      if (!admin && !member) {
+        await firebaseSignOut(auth);
+        if (status === 'rejected') {
+          return { error: 'Access denied: Your application was rejected.' };
+        }
+        return {
+          error:
+            'Your application is still pending administrator approval. You can sign in once approved.',
+        };
+      }
+
+      setAdminProfile(admin);
+      setMemberProfile(member);
+      return { error: null };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Sign in failed.';
+      return { error: msg };
     }
-
-    if (!data.user) {
-      return { error: 'Authentication failed.' };
-    }
-
-    const [admin, member] = await Promise.all([
-      fetchAdminProfile(data.user.id),
-      fetchMemberProfile(data.user.id),
-    ]);
-
-    if (!admin && !member) {
-      await supabase.auth.signOut();
-      return {
-        error: 'Your application is still pending admin approval or your account is not active.',
-      };
-    }
-
-    setAdminProfile(admin);
-    setMemberProfile(member);
-    return { error: null };
   };
 
   const requestPasswordReset = async (
     identifier: string,
     newLocalPassword?: string
   ): Promise<{ error: string | null; message: string | null }> => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !auth) {
       const normalized = identifier.trim().toLowerCase();
       const matched = DEMO_ROLE_MAP[normalized];
       if (!newLocalPassword || newLocalPassword.length < 6) {
@@ -240,30 +215,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           message: `Password updated for ${identifier.trim()}. You can sign in now.`,
         };
       }
+      return { error: 'No approved account found for that username/email.', message: null };
+    }
+
+    try {
+      await sendPasswordResetEmail(auth, identifier.trim());
       return {
-        error: 'No approved account found for that username/email.',
+        error: null,
+        message: 'Password reset email sent via Firebase Auth. Check your inbox.',
+      };
+    } catch (err) {
+      return {
+        error: err instanceof Error ? err.message : 'Failed to send reset email.',
         message: null,
       };
     }
-
-    const { error } = await supabase.auth.resetPasswordForEmail(identifier.trim(), {
-      redirectTo: `${window.location.origin}/admin/login`,
-    });
-
-    if (error) {
-      return { error: error.message, message: null };
-    }
-
-    return {
-      error: null,
-      message: 'Password reset email sent. Check your inbox and click the recovery link.',
-    };
   };
 
-  const updatePassword = async (newPassword: string): Promise<{ error: string | null }> => {
-    if (!supabase) return { error: null };
-    const { error } = await supabase.auth.updateUser({ password: newPassword });
-    if (error) return { error: error.message };
+  const updatePassword = async (_newPassword: string): Promise<{ error: string | null }> => {
     setIsPasswordRecovery(false);
     return { error: null };
   };
@@ -276,28 +245,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const signOut = async () => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !auth) {
       demoStore.clearAdmin();
       demoStore.clearMemberSession();
       setAdminProfile(null);
       setMemberProfile(null);
       return;
     }
-    await supabase.auth.signOut();
+    await firebaseSignOut(auth);
     setAdminProfile(null);
     setMemberProfile(null);
-    setSession(null);
+    setUser(null);
   };
 
   return (
     <AuthContext.Provider
       value={{
-        session,
-        user: session?.user ?? null,
+        user,
         adminProfile,
         memberProfile,
         loading,
-        isDemoMode: !supabase,
+        isDemoMode: !isFirebaseConfigured,
         isPasswordRecovery,
         signIn,
         signInDemo,

@@ -1,6 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Pencil, Trash2, Download, X, Loader2, FileText } from 'lucide-react';
-import { supabase } from '../../lib/supabase';
+import { db, isFirebaseConfigured } from '../../lib/firebase-config';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  getStorageDownloadUrl,
+  orderBy,
+  query,
+  serverTimestamp,
+  toIsoString,
+  updateDoc,
+  uploadFileToStorage,
+} from '../../lib/firebaseService';
 import { demoStore, fileToDataUrl } from '../../lib/localDemoStore';
 import { useAuth } from '../../context/AuthContext';
 import type { DocumentItem } from '../../types/database';
@@ -14,26 +28,36 @@ export const DocumentsTab: React.FC = () => {
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<DocumentItem | null>(null);
   const [title, setTitle] = useState('');
-  const [category, setCategory] = useState('Internal Policy');
+  const [category, setCategory] = useState('Project PPT / PDF');
   const [description, setDescription] = useState('');
   const [isPublic, setIsPublic] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [saving, setSaving] = useState(false);
 
   const loadDocs = async () => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setDocs(demoStore.getDocuments());
       setLoading(false);
       return;
     }
+
     setLoading(true);
-    const { data, error: err } = await supabase
-      .from('documents')
-      .select('*')
-      .order('created_at', { ascending: false });
-    if (err) setError(err.message);
-    if (data) setDocs(data as DocumentItem[]);
-    setLoading(false);
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'documents'), orderBy('created_at', 'desc'))
+      );
+      setDocs(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<DocumentItem, 'id'>),
+          created_at: toIsoString(d.data().created_at),
+        }))
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load documents.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
@@ -43,7 +67,7 @@ export const DocumentsTab: React.FC = () => {
   const openCreate = () => {
     setEditing(null);
     setTitle('');
-    setCategory('Internal Policy');
+    setCategory('Project PPT / PDF');
     setDescription('');
     setIsPublic(false);
     setFile(null);
@@ -70,7 +94,7 @@ export const DocumentsTab: React.FC = () => {
     setSaving(true);
     setError(null);
     try {
-      if (!supabase) {
+      if (!isFirebaseConfigured || !db) {
         let fileUrl = editing?.file_url ?? '';
         let fileName = editing?.file_name ?? '';
         if (file) {
@@ -92,17 +116,13 @@ export const DocumentsTab: React.FC = () => {
         return;
       }
 
-      let filePath = editing?.file_url ?? '';
+      let fileUrl = editing?.file_url ?? '';
       let fileName = editing?.file_name ?? '';
 
       if (file) {
         const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-        const path = `docs/${Date.now()}-${cleanName}`;
-        const { error: upErr } = await supabase.storage
-          .from('company-documents')
-          .upload(path, file);
-        if (upErr) throw new Error(upErr.message);
-        filePath = path;
+        const path = `project-documents/${Date.now()}-${cleanName}`;
+        fileUrl = await uploadFileToStorage(path, file);
         fileName = file.name;
       }
 
@@ -111,20 +131,18 @@ export const DocumentsTab: React.FC = () => {
         category: category.trim(),
         description: description.trim() || null,
         is_public: isPublic,
-        file_url: filePath,
+        file_url: fileUrl,
         file_name: fileName,
         uploaded_by: adminProfile?.id ?? null,
       };
 
       if (editing) {
-        const { error: updErr } = await supabase
-          .from('documents')
-          .update(payload)
-          .eq('id', editing.id);
-        if (updErr) throw new Error(updErr.message);
+        await updateDoc(doc(db, 'documents', editing.id), payload);
       } else {
-        const { error: insErr } = await supabase.from('documents').insert(payload);
-        if (insErr) throw new Error(insErr.message);
+        await addDoc(collection(db, 'documents'), {
+          ...payload,
+          created_at: serverTimestamp(),
+        });
       }
 
       setModalOpen(false);
@@ -137,34 +155,34 @@ export const DocumentsTab: React.FC = () => {
   };
 
   const handleDownload = async (d: DocumentItem) => {
-    if (!supabase) {
+    if (!isFirebaseConfigured) {
       const a = document.createElement('a');
       a.href = d.file_url;
       a.download = d.file_name;
       a.click();
       return;
     }
-    const { data, error: signErr } = await supabase.storage
-      .from('company-documents')
-      .createSignedUrl(d.file_url, 300);
-
-    if (signErr || !data?.signedUrl) {
-      setError(signErr?.message ?? 'Could not generate download link.');
-      return;
+    try {
+      const url = await getStorageDownloadUrl(d.file_url);
+      window.open(url, '_blank', 'noopener,noreferrer');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not download file.');
     }
-    window.open(data.signedUrl, '_blank', 'noopener,noreferrer');
   };
 
   const handleDelete = async (d: DocumentItem) => {
     if (!window.confirm(`Delete document "${d.title}"?`)) return;
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       demoStore.deleteDocument(d.id);
       await loadDocs();
       return;
     }
-    const { error: delErr } = await supabase.from('documents').delete().eq('id', d.id);
-    if (delErr) setError(delErr.message);
-    else await loadDocs();
+    try {
+      await deleteDoc(doc(db, 'documents', d.id));
+      await loadDocs();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete document.');
+    }
   };
 
   return (
@@ -176,7 +194,7 @@ export const DocumentsTab: React.FC = () => {
           onClick={openCreate}
           className="bp-gradient inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold text-white shadow-sm"
         >
-          <Plus className="h-4 w-4" /> Upload Document
+          <Plus className="h-4 w-4" /> Upload Document (PPT / PDF / DOCX)
         </button>
       </div>
 
@@ -190,7 +208,7 @@ export const DocumentsTab: React.FC = () => {
         <div className="py-12 text-center text-sm text-slate-500">Loading documents...</div>
       ) : docs.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50 p-10 text-center text-sm text-slate-500">
-          No company documents uploaded yet.
+          No company or project documents uploaded yet.
         </div>
       ) : (
         <div className="space-y-3">
@@ -209,7 +227,7 @@ export const DocumentsTab: React.FC = () => {
                       {d.category}
                     </span>
                     <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">
-                      {d.is_public ? 'Public' : 'Admin Only'}
+                      {d.is_public ? 'Public' : 'Members & Admins'}
                     </span>
                   </div>
                   <h4 className="text-sm font-bold text-slate-900">{d.title}</h4>
@@ -298,10 +316,11 @@ export const DocumentsTab: React.FC = () => {
 
             <div>
               <label className="block text-xs font-bold text-slate-700">
-                File {editing ? '(optional)' : '*'}
+                File (PDF, PPT, PPTX, DOCX, Images) {editing ? '(optional)' : '*'}
               </label>
               <input
                 type="file"
+                accept=".pdf,.ppt,.pptx,.doc,.docx,image/*"
                 onChange={(e) => setFile(e.target.files?.[0] ?? null)}
                 className="mt-1 block w-full text-xs text-slate-600"
               />

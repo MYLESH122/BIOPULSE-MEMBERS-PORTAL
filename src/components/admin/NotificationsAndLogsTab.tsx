@@ -1,6 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { Bell, Send, Activity, Loader2, CheckCircle2 } from 'lucide-react';
-import { supabase } from '../../lib/supabase';
+import { db, isFirebaseConfigured } from '../../lib/firebase-config';
+import {
+  addDoc,
+  collection,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  serverTimestamp,
+  toIsoString,
+} from '../../lib/firebaseService';
 import { demoStore } from '../../lib/localDemoStore';
 import { useAuth } from '../../context/AuthContext';
 import type { ActivityLogItem, NotificationItem } from '../../types/database';
@@ -16,27 +26,31 @@ export const NotificationsAndLogsTab: React.FC = () => {
   const [sent, setSent] = useState(false);
 
   const loadAll = async () => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setNotifications(demoStore.getNotifications());
       setLogs(demoStore.getActivityLogs());
       return;
     }
 
-    const [{ data: nData }, { data: lData }] = await Promise.all([
-      supabase
-        .from('notifications')
-        .select('*')
-        .order('created_at', { ascending: false })
-        .limit(30),
-      supabase
-        .from('activity_logs')
-        .select('*')
-        .order('created_at', { ascending: false })
-        .limit(50),
+    const [nSnap, lSnap] = await Promise.all([
+      getDocs(query(collection(db, 'notifications'), orderBy('created_at', 'desc'), limit(30))),
+      getDocs(query(collection(db, 'activity_logs'), orderBy('created_at', 'desc'), limit(50))),
     ]);
 
-    if (nData) setNotifications(nData as NotificationItem[]);
-    if (lData) setLogs(lData as ActivityLogItem[]);
+    setNotifications(
+      nSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<NotificationItem, 'id'>),
+        created_at: toIsoString(d.data().created_at),
+      }))
+    );
+    setLogs(
+      lSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<ActivityLogItem, 'id'>),
+        created_at: toIsoString(d.data().created_at),
+      }))
+    );
   };
 
   useEffect(() => {
@@ -49,7 +63,7 @@ export const NotificationsAndLogsTab: React.FC = () => {
     setSending(true);
     setSent(false);
 
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       demoStore.addNotification({
         recipient_id: null,
         title: title.trim(),
@@ -65,13 +79,27 @@ export const NotificationsAndLogsTab: React.FC = () => {
         details: `Broadcast: ${title.trim()}`,
       });
     } else {
-      await supabase.from('notifications').insert({
-        recipient_id: null,
-        title: title.trim(),
-        message: message.trim(),
-        type,
-        created_by: adminProfile?.id || null,
-      });
+      await Promise.all([
+        addDoc(collection(db, 'notifications'), {
+          recipient_id: null,
+          title: title.trim(),
+          message: message.trim(),
+          type,
+          is_read: false,
+          created_by: adminProfile?.id || null,
+          created_at: serverTimestamp(),
+        }),
+        addDoc(collection(db, 'activity_logs'), {
+          actor_id: adminProfile?.id || null,
+          actor_name: adminProfile?.full_name || 'Admin',
+          actor_role: adminProfile?.role || 'Admin',
+          action: 'SENT_NOTIFICATION',
+          target_type: 'notification',
+          target_id: null,
+          details: `Broadcast: ${title.trim()}`,
+          created_at: serverTimestamp(),
+        }),
+      ]);
     }
 
     setSending(false);
@@ -83,7 +111,6 @@ export const NotificationsAndLogsTab: React.FC = () => {
 
   return (
     <div className="grid gap-8 lg:grid-cols-2">
-      {/* Send Announcement / Notification */}
       <div className="space-y-4">
         <form
           onSubmit={handleBroadcast}
@@ -177,7 +204,6 @@ export const NotificationsAndLogsTab: React.FC = () => {
         </div>
       </div>
 
-      {/* Activity Logs */}
       <div className="space-y-3">
         <h3 className="flex items-center gap-2 text-sm font-extrabold text-slate-900">
           <Activity className="h-4 w-4 text-[#164a75]" />

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Mail, MapPin, Phone, Send, CheckCircle2, RefreshCw } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { db, isFirebaseConfigured } from '../lib/firebase-config';
+import { addDoc, collection, doc, getDoc, serverTimestamp } from '../lib/firebaseService';
 import { DEFAULT_CONTACT_INFO, demoStore } from '../lib/localDemoStore';
 import type { ContactInfo } from '../types/database';
 import {
@@ -24,20 +25,17 @@ export const ContactPage: React.FC = () => {
   const [contactInfo, setContactInfo] = useState<ContactInfo>(DEFAULT_CONTACT_INFO);
 
   useEffect(() => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setContactInfo(demoStore.getContactInfo());
       return;
     }
-    supabase
-      .from('site_settings')
-      .select('value')
-      .eq('key', 'contact_info')
-      .maybeSingle()
-      .then(({ data }) => {
-        if (data?.value) {
-          setContactInfo({ ...DEFAULT_CONTACT_INFO, ...(data.value as Partial<ContactInfo>) });
+    getDoc(doc(db, 'company_settings', 'contact_info'))
+      .then((snap) => {
+        if (snap.exists()) {
+          setContactInfo({ ...DEFAULT_CONTACT_INFO, ...(snap.data() as Partial<ContactInfo>) });
         }
-      });
+      })
+      .catch(() => {});
   }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -56,7 +54,7 @@ export const ContactPage: React.FC = () => {
       return;
     }
 
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       demoStore.addContactMessage({
         name: name.trim(),
         email: email.trim(),
@@ -65,18 +63,20 @@ export const ContactPage: React.FC = () => {
       });
     } else {
       setSubmitting(true);
-      const { error: insertError } = await supabase.from('contact_messages').insert({
-        name: name.trim(),
-        email: email.trim(),
-        subject: subject.trim(),
-        message: message.trim(),
-      });
-      setSubmitting(false);
-
-      if (insertError) {
-        setError(insertError.message);
+      try {
+        await addDoc(collection(db, 'contact_messages'), {
+          name: name.trim(),
+          email: email.trim(),
+          subject: subject.trim(),
+          message: message.trim(),
+          created_at: serverTimestamp(),
+        });
+      } catch (err) {
+        setSubmitting(false);
+        setError(err instanceof Error ? err.message : 'Failed to send message.');
         return;
       }
+      setSubmitting(false);
     }
 
     markSubmissionTimestamp('contact');

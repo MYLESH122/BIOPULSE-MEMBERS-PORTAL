@@ -1,12 +1,25 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Pencil, Trash2, X, Loader2 } from 'lucide-react';
-import { supabase } from '../../lib/supabase';
+import { db, isFirebaseConfigured } from '../../lib/firebase-config';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  orderBy,
+  query,
+  serverTimestamp,
+  toIsoString,
+  updateDoc,
+  uploadFileToStorage,
+} from '../../lib/firebaseService';
 import { demoStore, fileToDataUrl } from '../../lib/localDemoStore';
 import { useAuth } from '../../context/AuthContext';
 import type { Post } from '../../types/database';
 
 export const PostsTab: React.FC = () => {
-  const { adminProfile } = useAuth();
+  const { adminProfile, memberProfile } = useAuth();
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -21,19 +34,30 @@ export const PostsTab: React.FC = () => {
   const [saving, setSaving] = useState(false);
 
   const loadPosts = async () => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setPosts(demoStore.getPosts());
       setLoading(false);
       return;
     }
+
     setLoading(true);
-    const { data, error: err } = await supabase
-      .from('posts')
-      .select('*')
-      .order('created_at', { ascending: false });
-    if (err) setError(err.message);
-    if (data) setPosts(data as Post[]);
-    setLoading(false);
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'posts'), orderBy('created_at', 'desc'))
+      );
+      setPosts(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<Post, 'id'>),
+          created_at: toIsoString(d.data().created_at),
+          updated_at: toIsoString(d.data().updated_at),
+        }))
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load posts.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
@@ -66,7 +90,7 @@ export const PostsTab: React.FC = () => {
     setError(null);
 
     try {
-      if (!supabase) {
+      if (!isFirebaseConfigured || !db) {
         let coverUrl = editing?.cover_url ?? null;
         if (coverFile) {
           coverUrl = await fileToDataUrl(coverFile);
@@ -78,7 +102,7 @@ export const PostsTab: React.FC = () => {
           content: content.trim(),
           published,
           cover_url: coverUrl,
-          author_id: adminProfile?.id ?? null,
+          author_id: adminProfile?.id ?? memberProfile?.id ?? null,
         });
         setModalOpen(false);
         await loadPosts();
@@ -88,11 +112,8 @@ export const PostsTab: React.FC = () => {
       let coverUrl = editing?.cover_url ?? null;
       if (coverFile) {
         const ext = coverFile.name.split('.').pop() || 'jpg';
-        const path = `posts/${Date.now()}-${crypto.randomUUID()}.${ext}`;
-        const { error: upErr } = await supabase.storage.from('public-media').upload(path, coverFile);
-        if (upErr) throw new Error(upErr.message);
-        const { data: pub } = supabase.storage.from('public-media').getPublicUrl(path);
-        coverUrl = pub.publicUrl;
+        const path = `public-media/posts/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+        coverUrl = await uploadFileToStorage(path, coverFile);
       }
 
       const payload = {
@@ -101,16 +122,17 @@ export const PostsTab: React.FC = () => {
         content: content.trim(),
         published,
         cover_url: coverUrl,
-        author_id: adminProfile?.id ?? null,
-        updated_at: new Date().toISOString(),
+        author_id: adminProfile?.id ?? memberProfile?.id ?? null,
+        updated_at: serverTimestamp(),
       };
 
       if (editing) {
-        const { error: updErr } = await supabase.from('posts').update(payload).eq('id', editing.id);
-        if (updErr) throw new Error(updErr.message);
+        await updateDoc(doc(db, 'posts', editing.id), payload);
       } else {
-        const { error: insErr } = await supabase.from('posts').insert(payload);
-        if (insErr) throw new Error(insErr.message);
+        await addDoc(collection(db, 'posts'), {
+          ...payload,
+          created_at: serverTimestamp(),
+        });
       }
 
       setModalOpen(false);
@@ -124,14 +146,17 @@ export const PostsTab: React.FC = () => {
 
   const handleDelete = async (p: Post) => {
     if (!window.confirm(`Delete post "${p.title}"?`)) return;
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       demoStore.deletePost(p.id);
       await loadPosts();
       return;
     }
-    const { error: delErr } = await supabase.from('posts').delete().eq('id', p.id);
-    if (delErr) setError(delErr.message);
-    else await loadPosts();
+    try {
+      await deleteDoc(doc(db, 'posts', p.id));
+      await loadPosts();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete post.');
+    }
   };
 
   return (

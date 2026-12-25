@@ -1,6 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Pencil, Trash2, IdCard, X, Loader2, Search, Eye, EyeOff, KeyRound } from 'lucide-react';
-import { supabase } from '../../lib/supabase';
+import { db, isFirebaseConfigured } from '../../lib/firebase-config';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  mapUserDocToMember,
+  query,
+  serverTimestamp,
+  updateDoc,
+  uploadFileToStorage,
+  where,
+} from '../../lib/firebaseService';
 import { demoStore, fileToDataUrl } from '../../lib/localDemoStore';
 import { DEPARTMENTS, type Member, type MemberContact } from '../../types/database';
 import { IdCardPreview } from '../IdCardPreview';
@@ -14,7 +27,6 @@ export const MembersTab: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [error, setError] = useState<string | null>(null);
 
-  // Add/Edit Modal
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Member | null>(null);
   const [name, setName] = useState('');
@@ -26,33 +38,39 @@ export const MembersTab: React.FC = () => {
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [saving, setSaving] = useState(false);
 
-  // ID Card Modal
   const [cardMember, setCardMember] = useState<Member | null>(null);
 
   const loadMembers = async () => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setMembers(demoStore.getMembers());
       setContacts(demoStore.getMemberContacts());
       setCredentials(demoStore.getMemberAccountsMap());
       setLoading(false);
       return;
     }
-    setLoading(true);
-    const [{ data: mData, error: mErr }, { data: cData }] = await Promise.all([
-      supabase.from('members').select('*').order('created_at', { ascending: false }),
-      supabase.from('member_contacts').select('*'),
-    ]);
 
-    if (mErr) setError(mErr.message);
-    if (mData) setMembers(mData as Member[]);
-    if (cData) {
-      const map: Record<string, MemberContact> = {};
-      (cData as MemberContact[]).forEach((c) => {
-        map[c.member_id] = c;
+    setLoading(true);
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'users'), where('status', '==', 'approved'))
+      );
+      const list = snap.docs.map((d) => mapUserDocToMember(d.id, d.data()));
+      const contactMap: Record<string, MemberContact> = {};
+      snap.docs.forEach((d) => {
+        const data = d.data();
+        contactMap[d.id] = {
+          member_id: d.id,
+          email: data.email ? String(data.email) : null,
+          phone: data.phone ? String(data.phone) : null,
+        };
       });
-      setContacts(map);
+      setMembers(list);
+      setContacts(contactMap);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load members.');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   useEffect(() => {
@@ -89,7 +107,7 @@ export const MembersTab: React.FC = () => {
     setError(null);
 
     try {
-      if (!supabase) {
+      if (!isFirebaseConfigured || !db) {
         let photoUrl = editing?.photo_url ?? null;
         if (photoFile) {
           photoUrl = await fileToDataUrl(photoFile);
@@ -112,54 +130,40 @@ export const MembersTab: React.FC = () => {
       let photoUrl = editing?.photo_url ?? null;
       if (photoFile) {
         const ext = photoFile.name.split('.').pop() || 'jpg';
-        const path = `members/${Date.now()}-${crypto.randomUUID()}.${ext}`;
-        const { error: upErr } = await supabase.storage.from('public-media').upload(path, photoFile);
-        if (upErr) throw new Error(upErr.message);
-        const { data: pub } = supabase.storage.from('public-media').getPublicUrl(path);
-        photoUrl = pub.publicUrl;
+        const path = `public-media/members/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+        photoUrl = await uploadFileToStorage(path, photoFile);
       }
 
       if (editing) {
-        const { error: updErr } = await supabase
-          .from('members')
-          .update({
-            name: name.trim(),
-            designation: designation.trim(),
-            department,
-            bio: bio.trim() || null,
-            photo_url: photoUrl,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', editing.id);
-
-        if (updErr) throw new Error(updErr.message);
-
-        if (email.trim()) {
-          await supabase.from('member_contacts').upsert({
-            member_id: editing.id,
-            email: email.trim(),
-          });
-        }
+        await updateDoc(doc(db, 'users', editing.id), {
+          full_name: name.trim(),
+          designation: designation.trim(),
+          department,
+          bio: bio.trim() || null,
+          photo_url: photoUrl,
+          email: email.trim() || '',
+          updated_at: serverTimestamp(),
+        });
       } else {
-        const { data: created, error: insErr } = await supabase
-          .from('members')
-          .insert({
-            name: name.trim(),
-            designation: designation.trim(),
-            department,
-            bio: bio.trim() || null,
-            photo_url: photoUrl,
-          })
-          .select()
-          .single();
-
-        if (insErr) throw new Error(insErr.message);
-        if (created && email.trim()) {
-          await supabase.from('member_contacts').upsert({
-            member_id: (created as Member).id,
-            email: email.trim(),
-          });
-        }
+        const yr = new Date().getUTCFullYear();
+        const code = `BP-${yr}-${String(members.length + 1).padStart(4, '0')}`;
+        await addDoc(collection(db, 'users'), {
+          member_code: code,
+          full_name: name.trim(),
+          designation: designation.trim(),
+          department,
+          bio: bio.trim() || null,
+          photo_url: photoUrl,
+          email: email.trim() || '',
+          role: ['Founder', 'Co-Founder', 'CEO'].includes(designation.trim())
+            ? designation.trim()
+            : 'Member',
+          status: 'approved',
+          is_active: true,
+          joining_date: new Date().toISOString().slice(0, 10),
+          created_at: serverTimestamp(),
+          updated_at: serverTimestamp(),
+        });
       }
 
       setModalOpen(false);
@@ -173,14 +177,17 @@ export const MembersTab: React.FC = () => {
 
   const handleDelete = async (m: Member) => {
     if (!window.confirm(`Delete member ${m.name} (${m.member_code})?`)) return;
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       demoStore.deleteMember(m.id);
       await loadMembers();
       return;
     }
-    const { error: delErr } = await supabase.from('members').delete().eq('id', m.id);
-    if (delErr) setError(delErr.message);
-    else await loadMembers();
+    try {
+      await deleteDoc(doc(db, 'users', m.id));
+      await loadMembers();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete member.');
+    }
   };
 
   const filteredMembers = searchQuery.trim()
@@ -255,94 +262,96 @@ export const MembersTab: React.FC = () => {
                 const isPassVisible = Boolean(visiblePasswords[m.id]);
 
                 return (
-                <tr key={m.id} className="hover:bg-slate-50/70">
-                  <td className="px-4 py-3">
-                    <div className="flex items-center gap-3">
-                      {m.photo_url ? (
-                        <img
-                          src={m.photo_url}
-                          alt={m.name}
-                          className="h-9 w-9 rounded-full object-cover"
-                        />
-                      ) : (
-                        <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[#164a75]/10 text-xs font-bold text-[#164a75]">
-                          {m.name[0]?.toUpperCase()}
-                        </div>
-                      )}
-                      <span className="font-semibold text-slate-900">{m.name}</span>
-                    </div>
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs font-bold text-[#164a75]">
-                    {m.member_code}
-                  </td>
-                  <td className="px-4 py-3 text-xs font-medium text-[#d9786c]">{m.designation}</td>
-                  <td className="px-4 py-3 text-xs text-slate-600">{m.department}</td>
-                  <td className="px-4 py-3 text-xs">
-                    {loginEmail ? (
-                      <div className="space-y-0.5">
-                        <p className="font-semibold text-slate-800">{loginEmail}</p>
-                        {loginPass ? (
-                          <div className="flex items-center gap-1.5">
-                            <span className="font-mono text-[11px] text-[#164a75]">
-                              {isPassVisible ? loginPass : '••••••••'}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setVisiblePasswords((prev) => ({
-                                  ...prev,
-                                  [m.id]: !prev[m.id],
-                                }))
-                              }
-                              className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-[#164a75]"
-                              title={isPassVisible ? 'Hide password' : 'Show password'}
-                            >
-                              {isPassVisible ? (
-                                <EyeOff className="h-3.5 w-3.5" />
-                              ) : (
-                                <Eye className="h-3.5 w-3.5" />
-                              )}
-                            </button>
-                          </div>
+                  <tr key={m.id} className="hover:bg-slate-50/70">
+                    <td className="px-4 py-3">
+                      <div className="flex items-center gap-3">
+                        {m.photo_url ? (
+                          <img
+                            src={m.photo_url}
+                            alt={m.name}
+                            className="h-9 w-9 rounded-full object-cover"
+                          />
                         ) : (
-                          <span className="text-[11px] text-slate-400">
-                            {supabase ? 'Encrypted (Supabase Auth)' : 'No password set'}
-                          </span>
+                          <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[#164a75]/10 text-xs font-bold text-[#164a75]">
+                            {m.name[0]?.toUpperCase()}
+                          </div>
                         )}
+                        <span className="font-semibold text-slate-900">{m.name}</span>
                       </div>
-                    ) : (
-                      <span className="text-[11px] text-slate-400">Not set</span>
-                    )}
-                  </td>
-                  <td className="px-4 py-3 text-right">
-                    <div className="inline-flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setCardMember(m)}
-                        title="View & Download ID Card"
-                        className="rounded-lg bg-[#48a583]/15 p-1.5 text-[#164a75] hover:bg-[#48a583]/25"
-                      >
-                        <IdCard className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openEdit(m)}
-                        title="Edit Member"
-                        className="rounded-lg p-1.5 text-slate-600 hover:bg-slate-100"
-                      >
-                        <Pencil className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDelete(m)}
-                        title="Delete Member"
-                        className="rounded-lg p-1.5 text-red-600 hover:bg-red-50"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    </div>
-                  </td>
-                </tr>
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs font-bold text-[#164a75]">
+                      {m.member_code}
+                    </td>
+                    <td className="px-4 py-3 text-xs font-medium text-[#d9786c]">
+                      {m.designation}
+                    </td>
+                    <td className="px-4 py-3 text-xs text-slate-600">{m.department}</td>
+                    <td className="px-4 py-3 text-xs">
+                      {loginEmail ? (
+                        <div className="space-y-0.5">
+                          <p className="font-semibold text-slate-800">{loginEmail}</p>
+                          {loginPass ? (
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono text-[11px] text-[#164a75]">
+                                {isPassVisible ? loginPass : '••••••••'}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setVisiblePasswords((prev) => ({
+                                    ...prev,
+                                    [m.id]: !prev[m.id],
+                                  }))
+                                }
+                                className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-[#164a75]"
+                                title={isPassVisible ? 'Hide password' : 'Show password'}
+                              >
+                                {isPassVisible ? (
+                                  <EyeOff className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Eye className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-[11px] text-slate-400">
+                              {isFirebaseConfigured ? 'Encrypted (Firebase Auth)' : 'No password set'}
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-slate-400">Not set</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setCardMember(m)}
+                          title="View & Download ID Card"
+                          className="rounded-lg bg-[#48a583]/15 p-1.5 text-[#164a75] hover:bg-[#48a583]/25"
+                        >
+                          <IdCard className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openEdit(m)}
+                          title="Edit Member"
+                          className="rounded-lg p-1.5 text-slate-600 hover:bg-slate-100"
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDelete(m)}
+                          title="Delete Member"
+                          className="rounded-lg p-1.5 text-red-600 hover:bg-red-50"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
                 );
               })}
             </tbody>
@@ -350,7 +359,6 @@ export const MembersTab: React.FC = () => {
         </div>
       )}
 
-      {/* Add/Edit Modal */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm">
           <form
@@ -393,22 +401,21 @@ export const MembersTab: React.FC = () => {
               </div>
             </div>
 
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-bold text-slate-700">Department *</label>
-                <select
-                  value={department}
-                  onChange={(e) => setDepartment(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                >
-                  {DEPARTMENTS.map((d) => (
-                    <option key={d} value={d}>
-                      {d}
-                    </option>
-                  ))}
-                </select>
-              </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700">Department *</label>
+              <select
+                value={department}
+                onChange={(e) => setDepartment(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+              >
+                {DEPARTMENTS.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+              </select>
             </div>
+
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
                 <label className="block text-xs font-bold text-slate-700">
@@ -478,7 +485,6 @@ export const MembersTab: React.FC = () => {
         </div>
       )}
 
-      {/* ID Card Modal */}
       {cardMember && (
         <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/75 p-4 backdrop-blur-sm">
           <div className="relative my-8 w-full max-w-3xl rounded-3xl bg-white p-6 shadow-2xl">

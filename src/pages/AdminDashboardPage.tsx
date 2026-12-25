@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Navigate } from 'react-router-dom';
+import { onSnapshot } from 'firebase/firestore';
 import {
   UserCheck,
   Users,
@@ -13,11 +14,13 @@ import {
   FileCode2,
   Bell,
   LayoutDashboard,
+  BarChart3,
   LogOut,
   ShieldCheck,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { supabase } from '../lib/supabase';
+import { db, isFirebaseConfigured } from '../lib/firebase-config';
+import { collection, limit, orderBy, query, toIsoString } from '../lib/firebaseService';
 import { demoStore } from '../lib/localDemoStore';
 import { downloadFullSiteHtml } from '../lib/exportHtml';
 import { JoinRequestsTab } from '../components/admin/JoinRequestsTab';
@@ -65,68 +68,124 @@ export const AdminDashboardPage: React.FC = () => {
 
   const [stats, setStats] = useState({
     totalMembers: 0,
-    pendingApps: 0,
     approvedMembers: 0,
+    pendingApps: 0,
     rejectedApps: 0,
     totalProjects: 0,
+    activeProjects: 0,
+    completedProjects: 0,
     totalDocs: 0,
   });
 
   const [memberNotifications, setMemberNotifications] = useState<NotificationItem[]>([]);
   const [memberProjects, setMemberProjects] = useState<Project[]>([]);
 
+  // Live Real-time Analytics via Firestore onSnapshot (or local store)
   useEffect(() => {
     if (!adminProfile) return;
 
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       const members = demoStore.getMembers();
       const reqs = demoStore.getRequests();
+      const projs = demoStore.getProjects();
       setStats({
-        totalMembers: members.length,
+        totalMembers: members.length + reqs.filter((r) => r.status === 'pending').length,
         approvedMembers: members.filter((m) => m.is_active).length,
         pendingApps: reqs.filter((r) => r.status === 'pending').length,
         rejectedApps: reqs.filter((r) => r.status === 'rejected').length,
-        totalProjects: demoStore.getProjects().length,
+        totalProjects: projs.length,
+        activeProjects: projs.filter((p) => p.status.toLowerCase() === 'active').length,
+        completedProjects: projs.filter((p) => p.status.toLowerCase() === 'completed').length,
         totalDocs: demoStore.getDocuments().length,
       });
       return;
     }
 
-    Promise.all([
-      supabase.from('profiles').select('*', { count: 'exact', head: true }),
-      supabase.from('profiles').select('*', { count: 'exact', head: true }).eq('status', 'approved'),
-      supabase.from('member_applications').select('*', { count: 'exact', head: true }).eq('status', 'pending'),
-      supabase.from('member_applications').select('*', { count: 'exact', head: true }).eq('status', 'rejected'),
-      supabase.from('projects').select('*', { count: 'exact', head: true }),
-      supabase.from('project_documents').select('*', { count: 'exact', head: true }),
-    ]).then(([mTotal, mApproved, rPending, rRejected, pTotal, dTotal]) => {
-      setStats({
-        totalMembers: mTotal.count || 0,
-        approvedMembers: mApproved.count || 0,
-        pendingApps: rPending.count || 0,
-        rejectedApps: rRejected.count || 0,
-        totalProjects: pTotal.count || 0,
-        totalDocs: dTotal.count || 0,
-      });
-    });
+    const unsubs: Array<() => void> = [];
+
+    unsubs.push(
+      onSnapshot(collection(db, 'users'), (snap) => {
+        const docs = snap.docs.map((d) => d.data());
+        setStats((prev) => ({
+          ...prev,
+          totalMembers: docs.length,
+          approvedMembers: docs.filter((d) => d.status === 'approved' && d.is_active !== false).length,
+        }));
+      })
+    );
+
+    unsubs.push(
+      onSnapshot(collection(db, 'join_requests'), (snap) => {
+        const docs = snap.docs.map((d) => d.data());
+        setStats((prev) => ({
+          ...prev,
+          pendingApps: docs.filter((d) => d.status === 'pending').length,
+          rejectedApps: docs.filter((d) => d.status === 'rejected').length,
+        }));
+      })
+    );
+
+    unsubs.push(
+      onSnapshot(collection(db, 'projects'), (snap) => {
+        const docs = snap.docs.map((d) => d.data());
+        setStats((prev) => ({
+          ...prev,
+          totalProjects: docs.length,
+          activeProjects: docs.filter((d) => String(d.status || '').toLowerCase() === 'active').length,
+          completedProjects: docs.filter((d) => String(d.status || '').toLowerCase() === 'completed').length,
+        }));
+      })
+    );
+
+    unsubs.push(
+      onSnapshot(collection(db, 'documents'), (snap) => {
+        setStats((prev) => ({
+          ...prev,
+          totalDocs: snap.size,
+        }));
+      })
+    );
+
+    return () => unsubs.forEach((u) => u());
   }, [adminProfile, activeTab]);
 
   useEffect(() => {
     if (!memberProfile || adminProfile) return;
 
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setMemberNotifications(demoStore.getNotifications());
       setMemberProjects(demoStore.getProjects());
       return;
     }
 
-    Promise.all([
-      supabase.from('notifications').select('*').order('created_at', { ascending: false }).limit(10),
-      supabase.from('projects').select('*').order('created_at', { ascending: false }),
-    ]).then(([nRes, pRes]) => {
-      if (nRes.data) setMemberNotifications(nRes.data as NotificationItem[]);
-      if (pRes.data) setMemberProjects(pRes.data as Project[]);
+    const unsubN = onSnapshot(
+      query(collection(db, 'notifications'), orderBy('created_at', 'desc'), limit(10)),
+      (snap) => {
+        setMemberNotifications(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<NotificationItem, 'id'>),
+            created_at: toIsoString(d.data().created_at),
+          }))
+        );
+      }
+    );
+
+    const unsubP = onSnapshot(collection(db, 'projects'), (snap) => {
+      setMemberProjects(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<Project, 'id'>),
+          created_at: toIsoString(d.data().created_at),
+          updated_at: toIsoString(d.data().updated_at),
+        }))
+      );
     });
+
+    return () => {
+      unsubN();
+      unsubP();
+    };
   }, [memberProfile, adminProfile]);
 
   if (loading) {
@@ -141,7 +200,7 @@ export const AdminDashboardPage: React.FC = () => {
     return <Navigate to="/admin/login" replace />;
   }
 
-  // Approved Member Dashboard (non-executive member logging in with Join email & password)
+  // Approved Member Dashboard
   if (!adminProfile && memberProfile) {
     return (
       <div className="min-h-[80vh] bg-slate-50 py-10">
@@ -276,6 +335,23 @@ export const AdminDashboardPage: React.FC = () => {
                       {memberProfile.year_of_study}
                     </p>
                   )}
+                  {memberProfile.qualification && (
+                    <p>
+                      <strong className="text-slate-800">Qualification:</strong>{' '}
+                      {memberProfile.qualification}
+                    </p>
+                  )}
+                  {memberProfile.skills && (
+                    <p>
+                      <strong className="text-slate-800">Skills:</strong> {memberProfile.skills}
+                    </p>
+                  )}
+                  {memberProfile.interests && (
+                    <p>
+                      <strong className="text-slate-800">Interests:</strong>{' '}
+                      {memberProfile.interests}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -360,6 +436,15 @@ export const AdminDashboardPage: React.FC = () => {
     await downloadFullSiteHtml();
   };
 
+  const maxMetric = Math.max(
+    stats.totalMembers,
+    stats.pendingApps,
+    stats.approvedMembers,
+    stats.totalProjects,
+    stats.totalDocs,
+    1
+  );
+
   return (
     <div className="min-h-[80vh] bg-slate-50 py-10">
       <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 space-y-6">
@@ -373,7 +458,7 @@ export const AdminDashboardPage: React.FC = () => {
               </div>
               {isDemoMode && (
                 <span className="rounded-full bg-[#d9786c]/15 px-3 py-1 text-xs font-bold text-[#d9786c]">
-                  Local Preview Mode (Browser Storage)
+                  Local Preview Mode (Add Firebase .env for Cloud Sync)
                 </span>
               )}
             </div>
@@ -404,24 +489,56 @@ export const AdminDashboardPage: React.FC = () => {
           </div>
         </div>
 
-        {/* Admin Statistics Cards */}
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-          {[
-            { label: 'Total Members', value: stats.totalMembers, color: 'text-[#164a75]' },
-            { label: 'Pending Apps', value: stats.pendingApps, color: 'text-amber-600' },
-            { label: 'Approved', value: stats.approvedMembers, color: 'text-[#0D9488]' },
-            { label: 'Rejected', value: stats.rejectedApps, color: 'text-red-600' },
-            { label: 'Projects', value: stats.totalProjects, color: 'text-[#164a75]' },
-            { label: 'Documents', value: stats.totalDocs, color: 'text-[#48a583]' },
-          ].map((stat) => (
-            <div
-              key={stat.label}
-              className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
-            >
-              <p className="text-[11px] font-bold text-slate-500 uppercase">{stat.label}</p>
-              <p className={`mt-1 text-2xl font-extrabold ${stat.color}`}>{stat.value}</p>
+        {/* Live Analytics Statistics & Chart */}
+        <div className="grid gap-4 lg:grid-cols-3">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:col-span-2">
+            {[
+              { label: 'Total Members', value: stats.totalMembers, color: 'text-[#164a75]' },
+              { label: 'Approved', value: stats.approvedMembers, color: 'text-[#0D9488]' },
+              { label: 'Pending', value: stats.pendingApps, color: 'text-amber-600' },
+              { label: 'Rejected', value: stats.rejectedApps, color: 'text-red-600' },
+              { label: 'Total Projects', value: stats.totalProjects, color: 'text-[#164a75]' },
+              { label: 'Active Projects', value: stats.activeProjects, color: 'text-[#48a583]' },
+              { label: 'Completed', value: stats.completedProjects, color: 'text-slate-700' },
+              { label: 'Documents', value: stats.totalDocs, color: 'text-[#d9786c]' },
+            ].map((stat) => (
+              <div
+                key={stat.label}
+                className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
+              >
+                <p className="text-[10px] font-bold text-slate-500 uppercase">{stat.label}</p>
+                <p className={`mt-1 text-2xl font-extrabold ${stat.color}`}>{stat.value}</p>
+              </div>
+            ))}
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="mb-3 flex items-center gap-2 text-xs font-extrabold text-slate-800 uppercase">
+              <BarChart3 className="h-4 w-4 text-[#0D9488]" />
+              Live Analytics Overview
             </div>
-          ))}
+            <div className="space-y-2.5 text-[11px]">
+              {[
+                { label: 'Approved Members', value: stats.approvedMembers, bar: 'bg-[#0D9488]' },
+                { label: 'Pending Apps', value: stats.pendingApps, bar: 'bg-amber-500' },
+                { label: 'Active Projects', value: stats.activeProjects, bar: 'bg-[#164a75]' },
+                { label: 'Documents', value: stats.totalDocs, bar: 'bg-[#d9786c]' },
+              ].map((row) => (
+                <div key={row.label}>
+                  <div className="flex justify-between font-semibold text-slate-600">
+                    <span>{row.label}</span>
+                    <span>{row.value}</span>
+                  </div>
+                  <div className="mt-1 h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${row.bar}`}
+                      style={{ width: `${Math.min(100, Math.round((row.value / maxMetric) * 100))}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
 
         {/* Navigation Tabs */}

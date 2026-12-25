@@ -1,6 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Pencil, Trash2, X, Loader2 } from 'lucide-react';
-import { supabase } from '../../lib/supabase';
+import { db, isFirebaseConfigured } from '../../lib/firebase-config';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  orderBy,
+  query,
+  serverTimestamp,
+  toIsoString,
+  updateDoc,
+  uploadFileToStorage,
+} from '../../lib/firebaseService';
 import { demoStore, fileToDataUrl } from '../../lib/localDemoStore';
 import type { Project } from '../../types/database';
 
@@ -23,19 +36,30 @@ export const ProjectsTab: React.FC = () => {
   const [saving, setSaving] = useState(false);
 
   const loadProjects = async () => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setProjects(demoStore.getProjects());
       setLoading(false);
       return;
     }
+
     setLoading(true);
-    const { data, error: err } = await supabase
-      .from('projects')
-      .select('*')
-      .order('created_at', { ascending: true });
-    if (err) setError(err.message);
-    if (data) setProjects(data as Project[]);
-    setLoading(false);
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'projects'), orderBy('created_at', 'asc'))
+      );
+      setProjects(
+        snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<Project, 'id'>),
+          created_at: toIsoString(d.data().created_at),
+          updated_at: toIsoString(d.data().updated_at),
+        }))
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load projects.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
@@ -84,7 +108,7 @@ export const ProjectsTab: React.FC = () => {
           .replace(/[^a-z0-9]+/g, '-')
           .replace(/(^-|-$)/g, '');
 
-      if (!supabase) {
+      if (!isFirebaseConfigured || !db) {
         let imageUrl = editing?.image_url ?? null;
         if (imageFile) {
           imageUrl = await fileToDataUrl(imageFile);
@@ -112,11 +136,8 @@ export const ProjectsTab: React.FC = () => {
       let imageUrl = editing?.image_url ?? null;
       if (imageFile) {
         const ext = imageFile.name.split('.').pop() || 'jpg';
-        const path = `projects/${Date.now()}-${crypto.randomUUID()}.${ext}`;
-        const { error: upErr } = await supabase.storage.from('public-media').upload(path, imageFile);
-        if (upErr) throw new Error(upErr.message);
-        const { data: pub } = supabase.storage.from('public-media').getPublicUrl(path);
-        imageUrl = pub.publicUrl;
+        const path = `project-images/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+        imageUrl = await uploadFileToStorage(path, imageFile);
       }
 
       const payload = {
@@ -132,15 +153,16 @@ export const ProjectsTab: React.FC = () => {
           .filter(Boolean),
         is_featured: isFeatured,
         image_url: imageUrl,
-        updated_at: new Date().toISOString(),
+        updated_at: serverTimestamp(),
       };
 
       if (editing) {
-        const { error: updErr } = await supabase.from('projects').update(payload).eq('id', editing.id);
-        if (updErr) throw new Error(updErr.message);
+        await updateDoc(doc(db, 'projects', editing.id), payload);
       } else {
-        const { error: insErr } = await supabase.from('projects').insert(payload);
-        if (insErr) throw new Error(insErr.message);
+        await addDoc(collection(db, 'projects'), {
+          ...payload,
+          created_at: serverTimestamp(),
+        });
       }
 
       setModalOpen(false);
@@ -154,14 +176,17 @@ export const ProjectsTab: React.FC = () => {
 
   const handleDelete = async (p: Project) => {
     if (!window.confirm(`Delete project "${p.title}"?`)) return;
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       demoStore.deleteProject(p.id);
       await loadProjects();
       return;
     }
-    const { error: delErr } = await supabase.from('projects').delete().eq('id', p.id);
-    if (delErr) setError(delErr.message);
-    else await loadProjects();
+    try {
+      await deleteDoc(doc(db, 'projects', p.id));
+      await loadProjects();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete project.');
+    }
   };
 
   return (
@@ -279,13 +304,15 @@ export const ProjectsTab: React.FC = () => {
               </div>
               <div>
                 <label className="block text-xs font-bold text-slate-700">Status *</label>
-                <input
-                  type="text"
-                  required
+                <select
                   value={status}
                   onChange={(e) => setStatus(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-                />
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="Active">Active</option>
+                  <option value="Completed">Completed</option>
+                  <option value="Research">Research</option>
+                </select>
               </div>
             </div>
 

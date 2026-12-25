@@ -1,101 +1,79 @@
-# BioPulse — Complete Full-Stack Biomedical Engineering Team Platform
+# BioPulse — Firebase Full-Stack Members Portal
 
 **Tagline:** Pulse of Innovation, Future of Technology
 
-## Project Structure
-```
-biopulse-members-portal/
-├── src/                  # React + TypeScript + Tailwind CSS frontend
-├── public/               # Static assets
-├── backend/              # Node.js + Express.js REST API + RBAC + tests
-│   ├── src/
-│   │   ├── config/       # env.js, supabase.js
-│   │   ├── controllers/  # auth, member, admin, project, notification, chat
-│   │   ├── middleware/   # auth.js (JWT + RBAC), rateLimiter, validate, errorHandler
-│   │   ├── routes/       # Express routes
-│   │   ├── services/     # activityService.js, notificationService.js
-│   │   ├── scripts/      # initAdmins.js (Founder, Co-Founder, CEO)
-│   │   ├── app.js
-│   │   └── server.js
-│   └── tests/            # Node test runner suite
-├── supabase/
-│   ├── schema.sql        # Full PostgreSQL schema, triggers, RLS, storage buckets
-│   └── seed.sql          # Flagship projects (RED LENS AI, NEUROVOICE AI, REHAVIOX)
-└── standalone/           # Single-file offline-capable index.html build
-```
+## Architecture
+- **Frontend**: React + TypeScript + Tailwind CSS (`src/`)
+- **Authentication**: Firebase Authentication (Email/Password, Email Verification, Password Reset, Custom Claims for 3 equal admins: `Founder`, `Co-Founder`, `CEO`)
+- **Database**: Cloud Firestore (`users`, `join_requests`, `projects`, `project_members`, `documents`, `notifications`, `chat_messages`, `conversations`, `activity_logs`, `id_cards`, `company_settings`, `gallery_photos`, `posts`, `contact_messages`)
+- **Storage**: Firebase Storage (`profile-photos/`, `project-images/`, `project-documents/`, `id-cards/`, `public-media/`)
+- **Cloud Functions**: `functions/index.js` (`approveJoinRequest`, `rejectJoinRequest`, `grantAdminRole`) + `functions/initAdmins.js`
+- **Security Rules**: `firestore.rules` & `storage.rules`
 
 ---
 
-## Step-by-Step Beginner Setup Guide
+## Beginner-Friendly Setup Guide (Windows 11 + VS Code)
 
-### Step 1: Open in VS Code & Install Packages
-1. Open the `biopulse-members-portal` folder in **VS Code**.
-2. Open the Terminal (`Ctrl + ~` or `Terminal -> New Terminal`) and run:
-   ```bash
-   # Install frontend packages
+### Step 1: Open Project in VS Code & Install Packages
+1. Install **Node.js (LTS)** from [nodejs.org](https://nodejs.org) and **VS Code**.
+2. Open the `biopulse-members-portal` folder in **VS Code**.
+3. Open the VS Code Terminal (`Ctrl + ~`) and run:
+   ```powershell
    npm install
-
-   # Install backend packages
-   cd backend
+   cd functions
    npm install
    cd ..
    ```
 
-### Step 2: Create Your Supabase Project & Run SQL
-1. Go to [supabase.com](https://supabase.com) and create a new project.
-2. Open **SQL Editor** → click **New Query** → paste the entire contents of `supabase/schema.sql` → click **Run**.
-3. Open another **New Query** → paste `supabase/seed.sql` → click **Run**.
-4. Go to **Project Settings → API** and copy:
-   - **Project URL** (`SUPABASE_URL`)
-   - **anon public** key (`SUPABASE_ANON_KEY`)
-   - **service_role** key (`SUPABASE_SERVICE_ROLE_KEY` — **KEEP SECRET! Backend only!**)
+### Step 2: Create a Firebase Project
+1. Go to [console.firebase.google.com](https://console.firebase.google.com) and click **Add Project** → name it `biopulse-portal`.
+2. In **Authentication → Sign-in method**, enable **Email/Password**.
+3. In **Firestore Database**, click **Create database** (Production mode).
+4. In **Storage**, click **Get started** (Production mode).
+5. Go to **Project Settings → General → Your apps → Web (`</>`)** → Register app → copy your `firebaseConfig` values.
 
-### Step 3: Configure Environment Variables
-1. **Frontend** (`.env` in root folder):
-   ```bash
-   cp .env.example .env
+### Step 3: Add Environment Variables
+1. Copy `.env.example` to `.env` in the root folder:
+   ```powershell
+   copy .env.example .env
    ```
-   Open `.env` and paste your `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, and `VITE_API_URL=http://localhost:5000/api`.
-2. **Backend** (`backend/.env`):
-   ```bash
-   cp backend/.env.example backend/.env
+2. Open `.env` in VS Code and paste your Firebase Web App values:
+   - `VITE_FIREBASE_API_KEY`
+   - `VITE_FIREBASE_AUTH_DOMAIN`
+   - `VITE_FIREBASE_PROJECT_ID`
+   - `VITE_FIREBASE_STORAGE_BUCKET`
+   - `VITE_FIREBASE_MESSAGING_SENDER_ID`
+   - `VITE_FIREBASE_APP_ID`
+
+### Step 4: Deploy Security Rules & Cloud Functions
+1. Install Firebase CLI once:
+   ```powershell
+   npm install -g firebase-tools
+   firebase login
+   firebase use --add
    ```
-   Open `backend/.env` and paste `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, and set passwords for `FOUNDER_PASSWORD`, `COFOUNDER_PASSWORD`, and `CEO_PASSWORD`.
-
-### Step 4: Initialize the 3 Equal Administrators
-Run this command once from the `backend/` folder to automatically create the Founder, Co-Founder, and CEO accounts with equal permissions:
-```bash
-cd backend
-npm run init-admins
-```
-
-### Step 5: Start Backend & Frontend Locally
-1. Terminal 1 (Backend):
-   ```bash
-   cd backend
-   npm run dev
+2. Deploy Firestore Rules, Storage Rules, and Cloud Functions:
+   ```powershell
+   firebase deploy --only firestore:rules,storage,functions
    ```
-2. Terminal 2 (Frontend):
-   ```bash
-   npm run dev
+
+### Step 5: Initialize the 3 Equal Administrators (Founder, Co-Founder, CEO)
+1. In Firebase Console → **Project Settings → Service Accounts**, click **Generate new private key**.
+2. Save the downloaded JSON file as `functions/serviceAccountKey.json` (**never commit this file!**).
+3. Run:
+   ```powershell
+   cd functions
+   npm run init-admins
+   cd ..
    ```
-3. Open the URL shown in the terminal (e.g. `http://localhost:5173`).
 
----
-
-## Deployment Guide
-
-### Deploy Backend to Render
-1. Push this repository to GitHub.
-2. On [render.com](https://render.com), click **New → Web Service** and connect your repo.
-3. Set **Root Directory** to `backend`, **Build Command** to `npm install`, **Start Command** to `npm start`.
-4. Add Environment Variables from `backend/.env` (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `CORS_ORIGINS=https://your-vercel-app.vercel.app`).
-
-### Deploy Frontend to Vercel / Netlify
-1. On [vercel.com](https://vercel.com) or [netlify.com](https://netlify.com), import the same GitHub repo.
-2. Set **Build Command** to `npm run build` and **Output Directory** to `dist`.
-3. Add Environment Variables:
-   - `VITE_SUPABASE_URL`
-   - `VITE_SUPABASE_ANON_KEY`
-   - `VITE_API_URL=https://your-render-backend.onrender.com/api`
-4. Click **Deploy**.
+### Step 6: Run Locally & Deploy
+- Run locally:
+  ```powershell
+  npm run dev
+  ```
+- Deploy to Firebase Hosting (or Vercel):
+  ```powershell
+  npm run build
+  firebase deploy --only hosting
+  ```

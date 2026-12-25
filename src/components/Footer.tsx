@@ -2,7 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Activity, Mail, MapPin, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { supabase } from '../lib/supabase';
+import { db, isFirebaseConfigured } from '../lib/firebase-config';
+import { doc, getDoc } from '../lib/firebaseService';
 import { DEFAULT_CONTACT_INFO, demoStore } from '../lib/localDemoStore';
 import { BIOPULSE_LOGO } from '../lib/logo';
 import type { ContactInfo } from '../types/database';
@@ -12,20 +13,17 @@ export const Footer: React.FC = () => {
   const [contactInfo, setContactInfo] = useState<ContactInfo>(DEFAULT_CONTACT_INFO);
 
   useEffect(() => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setContactInfo(demoStore.getContactInfo());
       return;
     }
-    supabase
-      .from('site_settings')
-      .select('value')
-      .eq('key', 'contact_info')
-      .maybeSingle()
-      .then(({ data }) => {
-        if (data?.value) {
-          setContactInfo({ ...DEFAULT_CONTACT_INFO, ...(data.value as Partial<ContactInfo>) });
+    getDoc(doc(db, 'company_settings', 'contact_info'))
+      .then((snap) => {
+        if (snap.exists()) {
+          setContactInfo({ ...DEFAULT_CONTACT_INFO, ...(snap.data() as Partial<ContactInfo>) });
         }
-      });
+      })
+      .catch(() => {});
   }, []);
   return (
     <footer className="border-t border-slate-200 bg-slate-50">

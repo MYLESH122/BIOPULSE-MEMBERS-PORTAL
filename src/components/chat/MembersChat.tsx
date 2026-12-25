@@ -9,7 +9,20 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { supabase } from '../../lib/supabase';
+import { onSnapshot, writeBatch } from 'firebase/firestore';
+import { db, isFirebaseConfigured } from '../../lib/firebase-config';
+import {
+  addDoc,
+  collection,
+  getDocs,
+  limit,
+  mapUserDocToMember,
+  orderBy,
+  query,
+  serverTimestamp,
+  toIsoString,
+  where,
+} from '../../lib/firebaseService';
 import { demoStore } from '../../lib/localDemoStore';
 import { useAuth } from '../../context/AuthContext';
 import type { ChatMessage, Member } from '../../types/database';
@@ -101,26 +114,29 @@ export const MembersChat: React.FC<{ compact?: boolean }> = ({ compact = false }
 
   // Load verified members for DM list
   useEffect(() => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setMembers(demoStore.getMembers().filter((m) => m.is_active));
       return;
     }
 
-    supabase
-      .from('members')
-      .select('*')
-      .eq('is_active', true)
-      .order('name', { ascending: true })
-      .then(({ data }) => {
-        if (data) setMembers(data as Member[]);
-      });
+    getDocs(
+      query(
+        collection(db, 'users'),
+        where('status', '==', 'approved'),
+        where('is_active', '==', true)
+      )
+    )
+      .then((snap) => {
+        setMembers(snap.docs.map((d) => mapUserDocToMember(d.id, d.data())));
+      })
+      .catch(() => {});
   }, []);
 
-  // Load messages + subscribe to Realtime updates
+  // Load messages + subscribe to Firestore Realtime onSnapshot updates
   useEffect(() => {
     if (!currentUser) return;
 
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setMessages(demoStore.getChatMessages(activeChannelId));
 
       const onStorage = (e: StorageEvent) => {
@@ -132,43 +148,37 @@ export const MembersChat: React.FC<{ compact?: boolean }> = ({ compact = false }
       return () => window.removeEventListener('storage', onStorage);
     }
 
-    supabase
-      .from('chat_messages')
-      .select('*')
-      .eq('channel_id', activeChannelId)
-      .order('created_at', { ascending: true })
-      .limit(200)
-      .then(({ data, error: fetchErr }) => {
-        if (fetchErr) setError(fetchErr.message);
-        if (data) setMessages(data as ChatMessage[]);
-      });
+    const q = query(
+      collection(db, 'chat_messages'),
+      where('channel_id', '==', activeChannelId),
+      orderBy('created_at', 'asc'),
+      limit(200)
+    );
 
-    const channel = supabase
-      .channel(`biopulse-chat-${activeChannelId}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'chat_messages',
-          filter: `channel_id=eq.${activeChannelId}`,
-        },
-        (payload) => {
-          if (payload.eventType === 'INSERT') {
-            const incoming = payload.new as ChatMessage;
-            setMessages((prev) =>
-              prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]
-            );
-          } else if (payload.eventType === 'DELETE') {
-            setMessages([]);
-          }
-        }
-      )
-      .subscribe();
+    const unsubscribe = onSnapshot(
+      q,
+      (snap) => {
+        setMessages(
+          snap.docs.map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              channel_id: String(data.channel_id || activeChannelId),
+              sender_id: String(data.sender_id || ''),
+              sender_name: String(data.sender_name || ''),
+              sender_role: String(data.sender_role || ''),
+              content: String(data.content || ''),
+              created_at: toIsoString(data.created_at),
+            };
+          })
+        );
+      },
+      (err) => {
+        setError(err.message);
+      }
+    );
 
-    return () => {
-      supabase?.removeChannel(channel);
-    };
+    return () => unsubscribe();
   }, [activeChannelId, currentUser]);
 
   // Auto-scroll to newest message
@@ -215,7 +225,7 @@ export const MembersChat: React.FC<{ compact?: boolean }> = ({ compact = false }
         photoUrl: m.photo_url,
       }));
 
-    const combined = supabase
+    const combined = isFirebaseConfigured
       ? [group, ...memberContacts]
       : [group, ...leadershipContacts, ...memberContacts];
 
@@ -242,7 +252,7 @@ export const MembersChat: React.FC<{ compact?: boolean }> = ({ compact = false }
     setIsTyping(false);
     setError(null);
 
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       const created = demoStore.sendChatMessage({
         channel_id: activeChannelId,
         sender_id: currentUser.id,
@@ -255,28 +265,20 @@ export const MembersChat: React.FC<{ compact?: boolean }> = ({ compact = false }
     }
 
     setSending(true);
-    const { data, error: insErr } = await supabase
-      .from('chat_messages')
-      .insert({
+    try {
+      await addDoc(collection(db, 'chat_messages'), {
         channel_id: activeChannelId,
         sender_id: currentUser.id,
         sender_name: currentUser.name,
         sender_role: currentUser.role,
         content: body,
-      })
-      .select()
-      .single();
-    setSending(false);
-
-    if (insErr) {
-      setError(insErr.message);
+        created_at: serverTimestamp(),
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to send message.');
       setText(body);
-      return;
-    }
-
-    if (data) {
-      const created = data as ChatMessage;
-      setMessages((prev) => (prev.some((m) => m.id === created.id) ? prev : [...prev, created]));
+    } finally {
+      setSending(false);
     }
   };
 
@@ -285,21 +287,23 @@ export const MembersChat: React.FC<{ compact?: boolean }> = ({ compact = false }
     if (!window.confirm(`Clear all messages in "${selectedContact.name}"?`)) return;
     setError(null);
 
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       demoStore.clearChatMessages(activeChannelId);
       setMessages([]);
       return;
     }
 
-    const { error: delErr } = await supabase
-      .from('chat_messages')
-      .delete()
-      .eq('channel_id', activeChannelId);
-    if (delErr) {
-      setError(delErr.message);
-      return;
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'chat_messages'), where('channel_id', '==', activeChannelId))
+      );
+      const batch = writeBatch(db);
+      snap.docs.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+      setMessages([]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to clear chat.');
     }
-    setMessages([]);
   };
 
   if (!currentUser) return null;

@@ -8,8 +8,20 @@ import {
   Loader2,
   Lock,
 } from 'lucide-react';
-import { supabase } from '../lib/supabase';
-import { isBackendConfigured, API_BASE_URL } from '../lib/api';
+import {
+  createUserWithEmailAndPassword,
+  sendEmailVerification,
+  signOut as firebaseSignOut,
+} from 'firebase/auth';
+import { auth, db, isFirebaseConfigured } from '../lib/firebase-config';
+import {
+  addDoc,
+  collection,
+  doc,
+  serverTimestamp,
+  setDoc,
+  uploadFileToStorage,
+} from '../lib/firebaseService';
 import { demoStore, fileToDataUrl } from '../lib/localDemoStore';
 import { DEPARTMENTS } from '../types/database';
 import {
@@ -26,11 +38,13 @@ export const JoinPage: React.FC = () => {
   const [department, setDepartment] = useState<string>(DEPARTMENTS[0]);
   const [collegeName, setCollegeName] = useState('');
   const [yearOfStudy, setYearOfStudy] = useState('1st Year');
+  const [qualification, setQualification] = useState('');
+  const [skills, setSkills] = useState('');
+  const [interests, setInterests] = useState('');
   const [introduction, setIntroduction] = useState('');
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
 
-  // Spam protection states
   const [honeypot, setHoneypot] = useState('');
   const [formLoadedAt] = useState(() => Date.now());
   const [challenge, setChallenge] = useState(() => generateMathChallenge());
@@ -81,7 +95,7 @@ export const JoinPage: React.FC = () => {
 
     setSubmitting(true);
     try {
-      if (!supabase) {
+      if (!isFirebaseConfigured || !auth || !db) {
         const photoDataUrl = await fileToDataUrl(photoFile);
         demoStore.addRequest({
           name: name.trim(),
@@ -94,68 +108,60 @@ export const JoinPage: React.FC = () => {
           introduction: introduction.trim(),
           password,
         });
-      } else if (isBackendConfigured) {
-        const formData = new FormData();
-        formData.append('fullName', name.trim());
-        formData.append('email', email.trim());
-        formData.append('phone', phone.trim());
-        formData.append('department', department);
-        formData.append('collegeName', collegeName.trim());
-        formData.append('yearOfStudy', yearOfStudy);
-        formData.append('introduction', introduction.trim());
-        formData.append('password', password);
-        formData.append('photo', photoFile);
-
-        const res = await fetch(`${API_BASE_URL}/auth/register`, {
-          method: 'POST',
-          body: formData,
-        });
-        const payload = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(payload?.error || 'Registration failed.');
-        }
       } else {
+        // 1. Create Firebase Auth account & send email verification
+        const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+        await sendEmailVerification(cred.user).catch(() => {});
+
+        // 2. Upload portrait photo to Firebase Storage
         const ext = photoFile.name.split('.').pop()?.toLowerCase() || 'jpg';
-        const filePath = `applicants/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+        const storagePath = `profile-photos/${cred.user.uid}-${Date.now()}.${ext}`;
+        const photoUrl = await uploadFileToStorage(storagePath, photoFile);
 
-        const { error: uploadError } = await supabase.storage
-          .from('profile-photos')
-          .upload(filePath, photoFile, {
-            contentType: photoFile.type,
-            upsert: false,
-          });
-
-        if (uploadError) {
-          throw new Error(`Photo upload failed: ${uploadError.message}`);
-        }
-
-        // Register applicant credentials so they can log in once an admin approves them
-        let userId: string | null = null;
-        if (password.length >= 6) {
-          const { data: signUpData } = await supabase.auth.signUp({
-            email: email.trim(),
-            password,
-          });
-          userId = signUpData.user?.id ?? null;
-          await supabase.auth.signOut();
-        }
-
-        const { error: insertError } = await supabase.from('member_applications').insert({
-          user_id: userId,
+        // 3. Create pending user profile & join request in Firestore
+        await setDoc(doc(db, 'users', cred.user.uid), {
+          uid: cred.user.uid,
           full_name: name.trim(),
           email: email.trim(),
           phone: phone.trim(),
           department,
           college_name: collegeName.trim(),
           year_of_study: yearOfStudy,
-          photo_path: filePath,
-          introduction: introduction.trim(),
+          qualification: qualification.trim(),
+          skills: skills.trim(),
+          interests: interests.trim(),
+          bio: introduction.trim(),
+          photo_url: photoUrl,
+          role: 'Member',
           status: 'pending',
+          is_active: false,
+          created_at: serverTimestamp(),
+          updated_at: serverTimestamp(),
         });
 
-        if (insertError) {
-          throw new Error(insertError.message);
-        }
+        await addDoc(collection(db, 'join_requests'), {
+          user_id: cred.user.uid,
+          full_name: name.trim(),
+          email: email.trim(),
+          phone: phone.trim(),
+          department,
+          college_name: collegeName.trim(),
+          year_of_study: yearOfStudy,
+          qualification: qualification.trim(),
+          skills: skills.trim(),
+          interests: interests.trim(),
+          introduction: introduction.trim(),
+          photo_url: photoUrl,
+          photo_path: storagePath,
+          status: 'pending',
+          designation: null,
+          reviewed_by: null,
+          reviewed_at: null,
+          created_at: serverTimestamp(),
+        });
+
+        // Sign out immediately so pending applicant cannot access protected routes
+        await firebaseSignOut(auth);
       }
 
       markSubmissionTimestamp('join_request');
@@ -165,6 +171,9 @@ export const JoinPage: React.FC = () => {
       setPassword('');
       setPhone('');
       setCollegeName('');
+      setQualification('');
+      setSkills('');
+      setInterests('');
       setIntroduction('');
       setPhotoFile(null);
       setPhotoPreview(null);
@@ -189,9 +198,8 @@ export const JoinPage: React.FC = () => {
             Join With Us
           </h1>
           <p className="mt-3 text-base text-slate-600">
-            Apply to become an official BioPulse member. Submitting a request does not grant
-            membership automatically—our Founder, Co-Founder, or CEO will review your application
-            and assign your official designation &amp; Member ID.
+            Apply to become an official BioPulse member. Your status remains{' '}
+            <strong>pending</strong> until approved by our Founder, Co-Founder, or CEO.
           </p>
         </div>
 
@@ -203,10 +211,9 @@ export const JoinPage: React.FC = () => {
                 Application Submitted!
               </h2>
               <p className="mx-auto mt-3 max-w-md text-sm leading-relaxed text-slate-600">
-                Your join request is now <strong>pending admin review</strong>. Your contact
-                details and photo are kept strictly private and visible only to BioPulse admins.
-                Once accepted, your official <span className="font-mono font-bold">BP-YYYY-XXXX</span>{' '}
-                ID card will be issued.
+                Your join request is now <strong>pending admin review</strong> (and a verification
+                email has been sent if Firebase Auth is active). Once approved, you can sign in
+                and access your <span className="font-mono font-bold">BP-YYYY-XXXX</span> ID card.
               </p>
               <button
                 type="button"
@@ -218,7 +225,6 @@ export const JoinPage: React.FC = () => {
             </div>
           ) : (
             <form onSubmit={handleSubmit} className="space-y-6">
-              {/* Honeypot field for bots */}
               <div className="hidden" aria-hidden="true">
                 <label htmlFor="company-fax">Company Fax</label>
                 <input
@@ -334,7 +340,39 @@ export const JoinPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* Photo Upload */}
+              <div className="grid gap-5 sm:grid-cols-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">Qualification</label>
+                  <input
+                    type="text"
+                    value={qualification}
+                    onChange={(e) => setQualification(e.target.value)}
+                    placeholder="e.g., B.E. Biomedical"
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-[#164a75] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">Skills</label>
+                  <input
+                    type="text"
+                    value={skills}
+                    onChange={(e) => setSkills(e.target.value)}
+                    placeholder="Python, AI, Sensors"
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-[#164a75] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">Interests</label>
+                  <input
+                    type="text"
+                    value={interests}
+                    onChange={(e) => setInterests(e.target.value)}
+                    placeholder="Medical Imaging, R&D"
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-[#164a75] focus:outline-none"
+                  />
+                </div>
+              </div>
+
               <div>
                 <label className="block text-xs font-bold text-slate-700">
                   Portrait Photo * (JPG/PNG/WebP, max 5 MB)
@@ -360,14 +398,13 @@ export const JoinPage: React.FC = () => {
                     />
                     <p className="mt-2 flex items-center gap-1.5 text-[11px] text-slate-500">
                       <Lock className="h-3.5 w-3.5 text-[#48a583]" />
-                      Stored in a private bucket—only BioPulse admins can view your photo, email,
-                      and phone.
+                      Stored securely in Firebase Storage—only BioPulse admins can review your
+                      private contact details.
                     </p>
                   </div>
                 </div>
               </div>
 
-              {/* Introduction */}
               <div>
                 <label className="block text-xs font-bold text-slate-700">
                   Introduction &amp; Background * (min 15 characters)
@@ -384,7 +421,6 @@ export const JoinPage: React.FC = () => {
                 />
               </div>
 
-              {/* Human Verification */}
               <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
                 <div className="flex items-center justify-between">
                   <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700">

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Cpu, Eye, AudioWaveform, Activity } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { db, isFirebaseConfigured } from '../lib/firebase-config';
+import { collection, getDocs, orderBy, query, toIsoString } from '../lib/firebaseService';
 import { demoStore } from '../lib/localDemoStore';
 import { DEFAULT_PROJECTS } from '../lib/defaultData';
 import type { Project } from '../types/database';
@@ -16,19 +17,24 @@ export const ProjectsPage: React.FC = () => {
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
 
   useEffect(() => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setProjects(demoStore.getProjects());
       return;
     }
-    supabase
-      .from('projects')
-      .select('*')
-      .order('created_at', { ascending: true })
-      .then(({ data }) => {
-        if (data && data.length > 0) {
-          setProjects(data as Project[]);
+    getDocs(query(collection(db, 'projects'), orderBy('created_at', 'asc')))
+      .then((snap) => {
+        if (!snap.empty) {
+          setProjects(
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<Project, 'id'>),
+              created_at: toIsoString(d.data().created_at),
+              updated_at: toIsoString(d.data().updated_at),
+            }))
+          );
         }
-      });
+      })
+      .catch(() => {});
   }, []);
 
   const categories = ['All', ...Array.from(new Set(projects.map((p) => p.category)))];

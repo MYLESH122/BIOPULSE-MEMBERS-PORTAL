@@ -1,0 +1,62 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && request.auth.token.isAdmin == true;
+    }
+
+    function isImage() {
+      return request.resource.contentType.matches('image/.*') &&
+        request.resource.size <= 10 * 1024 * 1024;
+    }
+
+    function isAllowedDocument() {
+      return request.resource.size <= 25 * 1024 * 1024 && (
+        request.resource.contentType == 'application/pdf' ||
+        request.resource.contentType == 'application/vnd.ms-powerpoint' ||
+        request.resource.contentType == 'application/vnd.openxmlformats-officedocument.presentationml.presentation' ||
+        request.resource.contentType == 'application/msword' ||
+        request.resource.contentType == 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+        request.resource.contentType.matches('image/.*')
+      );
+    }
+
+    // Profile photos: applicants can upload images (<=5MB); only admins or owner can read
+    match /profile-photos/{allPaths=**} {
+      allow create: if request.resource.contentType.matches('image/.*') &&
+        request.resource.size <= 5 * 1024 * 1024;
+      allow read, delete: if isAdmin();
+    }
+
+    // Public media (approved member portraits, gallery, post covers)
+    match /public-media/{allPaths=**} {
+      allow read: if true;
+      allow write: if isSignedIn() && isImage();
+    }
+
+    // Project images
+    match /project-images/{allPaths=**} {
+      allow read: if true;
+      allow write: if isSignedIn() && isImage();
+    }
+
+    // Project documents (PPT, PDF, DOCX, images) — only admins upload/delete; signed-in users read
+    match /project-documents/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin() && isAllowedDocument();
+      allow delete: if isAdmin();
+    }
+
+    // ID Cards
+    match /id-cards/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+  }
+}

@@ -1,6 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { Check, X, Mail, Phone, Clock, Loader2, IdCard } from 'lucide-react';
-import { supabase } from '../../lib/supabase';
+import { db, isFirebaseConfigured } from '../../lib/firebase-config';
+import {
+  approveJoinRequestFirebase,
+  collection,
+  getDocs,
+  getStorageDownloadUrl,
+  mapJoinRequestDoc,
+  orderBy,
+  query,
+  rejectJoinRequestFirebase,
+} from '../../lib/firebaseService';
 import { demoStore } from '../../lib/localDemoStore';
 import type { JoinRequest, Member } from '../../types/database';
 import { IdCardPreview } from '../IdCardPreview';
@@ -11,17 +21,15 @@ export const JoinRequestsTab: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<'pending' | 'accepted' | 'rejected'>('pending');
 
-  // Accept modal state
   const [acceptTarget, setAcceptTarget] = useState<JoinRequest | null>(null);
   const [designation, setDesignation] = useState('');
   const [processingId, setProcessingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Newly generated ID card modal
   const [issuedCard, setIssuedCard] = useState<{ member: Member; email: string } | null>(null);
 
   const loadRequests = async () => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       const rows = demoStore.getRequests();
       setRequests(rows);
       const urlMap: Record<string, string> = {};
@@ -32,37 +40,33 @@ export const JoinRequestsTab: React.FC = () => {
       setLoading(false);
       return;
     }
+
     setLoading(true);
-    const { data, error: fetchErr } = await supabase
-      .from('join_requests')
-      .select('*')
-      .order('created_at', { ascending: false });
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'join_requests'), orderBy('created_at', 'desc'))
+      );
+      const rows = snap.docs.map((d) => mapJoinRequestDoc(d.id, d.data()));
+      setRequests(rows);
 
-    if (fetchErr) {
-      setError(fetchErr.message);
+      const urlMap: Record<string, string> = {};
+      await Promise.all(
+        rows
+          .filter((r) => Boolean(r.photo_path))
+          .map(async (r) => {
+            try {
+              urlMap[r.id] = await getStorageDownloadUrl(r.photo_path!);
+            } catch {
+              // Ignore missing file
+            }
+          })
+      );
+      setSignedUrls(urlMap);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load join requests.');
+    } finally {
       setLoading(false);
-      return;
     }
-
-    const rows = (data ?? []) as JoinRequest[];
-    setRequests(rows);
-
-    // Generate short-lived signed URLs for private applicant photos
-    const urlMap: Record<string, string> = {};
-    await Promise.all(
-      rows
-        .filter((r) => Boolean(r.photo_path))
-        .map(async (r) => {
-          const { data: signed } = await supabase!.storage
-            .from('applicant-photos')
-            .createSignedUrl(r.photo_path!, 3600);
-          if (signed?.signedUrl) {
-            urlMap[r.id] = signed.signedUrl;
-          }
-        })
-    );
-    setSignedUrls(urlMap);
-    setLoading(false);
   };
 
   useEffect(() => {
@@ -77,7 +81,7 @@ export const JoinRequestsTab: React.FC = () => {
     setError(null);
 
     try {
-      if (!supabase) {
+      if (!isFirebaseConfigured || !db) {
         const result = demoStore.acceptRequest(acceptTarget.id, designation.trim());
         setIssuedCard(result);
         setAcceptTarget(null);
@@ -86,38 +90,15 @@ export const JoinRequestsTab: React.FC = () => {
         return;
       }
 
-      let publicPhotoUrl: string | null = null;
-
-      // Promote private applicant photo to public-media bucket for Team & ID Card
-      if (acceptTarget.photo_path) {
-        const { data: blob, error: dlErr } = await supabase.storage
-          .from('applicant-photos')
-          .download(acceptTarget.photo_path);
-
-        if (!dlErr && blob) {
-          const ext = acceptTarget.photo_path.split('.').pop() || 'jpg';
-          const publicPath = `members/${Date.now()}-${crypto.randomUUID()}.${ext}`;
-          const { error: upErr } = await supabase.storage
-            .from('public-media')
-            .upload(publicPath, blob, { contentType: blob.type || 'image/jpeg' });
-
-          if (!upErr) {
-            const { data: pub } = supabase.storage.from('public-media').getPublicUrl(publicPath);
-            publicPhotoUrl = pub.publicUrl;
-          }
-        }
-      }
-
-      const { data: memberData, error: rpcErr } = await supabase.rpc('accept_join_request', {
-        p_request_id: acceptTarget.id,
-        p_designation: designation.trim(),
-        p_public_photo_url: publicPhotoUrl,
-      });
-
-      if (rpcErr) throw new Error(rpcErr.message);
+      const publicPhotoUrl = signedUrls[acceptTarget.id] || acceptTarget.photo_path || null;
+      const member = await approveJoinRequestFirebase(
+        acceptTarget.id,
+        designation.trim(),
+        publicPhotoUrl
+      );
 
       setIssuedCard({
-        member: memberData as Member,
+        member,
         email: acceptTarget.email,
       });
       setAcceptTarget(null);
@@ -131,28 +112,21 @@ export const JoinRequestsTab: React.FC = () => {
   };
 
   const handleReject = async (req: JoinRequest) => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       demoStore.rejectRequest(req.id);
       await loadRequests();
       return;
     }
     setProcessingId(req.id);
     setError(null);
-
-    const { error: updErr } = await supabase
-      .from('join_requests')
-      .update({
-        status: 'rejected',
-        reviewed_at: new Date().toISOString(),
-      })
-      .eq('id', req.id);
-
-    setProcessingId(null);
-    if (updErr) {
-      setError(updErr.message);
-      return;
+    try {
+      await rejectJoinRequestFirebase(req.id);
+      await loadRequests();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reject request.');
+    } finally {
+      setProcessingId(null);
     }
-    await loadRequests();
   };
 
   const filtered = requests.filter((r) => r.status === statusFilter);
@@ -217,7 +191,10 @@ export const JoinRequestsTab: React.FC = () => {
                   </div>
                   <div className="min-w-0 flex-1">
                     <h3 className="truncate text-base font-bold text-slate-900">{req.name}</h3>
-                    <p className="text-xs font-semibold text-[#48a583]">{req.department}</p>
+                    <p className="text-xs font-semibold text-[#48a583]">
+                      {req.department}
+                      {req.college_name ? ` • ${req.college_name}` : ''}
+                    </p>
                     <div className="mt-1.5 space-y-1 text-xs text-slate-600">
                       <p className="flex items-center gap-1.5 truncate">
                         <Mail className="h-3.5 w-3.5 text-slate-400" />
@@ -277,7 +254,6 @@ export const JoinRequestsTab: React.FC = () => {
         </div>
       )}
 
-      {/* Designation Modal */}
       {acceptTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm">
           <form
@@ -326,7 +302,6 @@ export const JoinRequestsTab: React.FC = () => {
         </div>
       )}
 
-      {/* Issued ID Card Modal */}
       {issuedCard && (
         <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/75 p-4 backdrop-blur-sm">
           <div className="relative my-8 w-full max-w-3xl rounded-3xl bg-white p-6 shadow-2xl">

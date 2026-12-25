@@ -1,7 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, Cpu, Eye, AudioWaveform, Activity, Sparkles, Newspaper } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { db, isFirebaseConfigured } from '../lib/firebase-config';
+import {
+  collection,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  toIsoString,
+  where,
+} from '../lib/firebaseService';
 import { demoStore } from '../lib/localDemoStore';
 import { DEFAULT_PROJECTS } from '../lib/defaultData';
 import { BIOPULSE_LOGO } from '../lib/logo';
@@ -18,30 +27,46 @@ export const HomePage: React.FC = () => {
   const [posts, setPosts] = useState<Post[]>([]);
 
   useEffect(() => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setProjects(demoStore.getProjects().filter((p) => p.is_featured));
       setPosts(demoStore.getPosts().filter((p) => p.published).slice(0, 3));
       return;
     }
 
-    supabase
-      .from('projects')
-      .select('*')
-      .eq('is_featured', true)
-      .order('created_at', { ascending: true })
-      .then(({ data }) => {
-        if (data && data.length > 0) setProjects(data as Project[]);
-      });
+    getDocs(query(collection(db, 'projects'), where('is_featured', '==', true)))
+      .then((snap) => {
+        if (!snap.empty) {
+          setProjects(
+            snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<Project, 'id'>),
+              created_at: toIsoString(d.data().created_at),
+              updated_at: toIsoString(d.data().updated_at),
+            }))
+          );
+        }
+      })
+      .catch(() => {});
 
-    supabase
-      .from('posts')
-      .select('*')
-      .eq('published', true)
-      .order('created_at', { ascending: false })
-      .limit(3)
-      .then(({ data }) => {
-        if (data) setPosts(data as Post[]);
-      });
+    getDocs(
+      query(
+        collection(db, 'posts'),
+        where('published', '==', true),
+        orderBy('created_at', 'desc'),
+        limit(3)
+      )
+    )
+      .then((snap) => {
+        setPosts(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<Post, 'id'>),
+            created_at: toIsoString(d.data().created_at),
+            updated_at: toIsoString(d.data().updated_at),
+          }))
+        );
+      })
+      .catch(() => {});
   }, []);
 
   return (
@@ -177,7 +202,7 @@ export const HomePage: React.FC = () => {
         </div>
       </section>
 
-      {/* Latest Posts (if any in Supabase) */}
+      {/* Latest Posts (if any in Firestore) */}
       {posts.length > 0 && (
         <section className="border-t border-slate-100 bg-slate-50/70 py-16">
           <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">

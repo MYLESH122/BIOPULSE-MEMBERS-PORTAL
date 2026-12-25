@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Image as ImageIcon, X } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { db, isFirebaseConfigured } from '../lib/firebase-config';
+import { collection, getDocs, orderBy, query, toIsoString } from '../lib/firebaseService';
 import { demoStore } from '../lib/localDemoStore';
 import type { GalleryPhoto } from '../types/database';
 
@@ -11,20 +12,24 @@ export const GalleryPage: React.FC = () => {
   const [lightbox, setLightbox] = useState<GalleryPhoto | null>(null);
 
   useEffect(() => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setPhotos(demoStore.getGallery());
       setLoading(false);
       return;
     }
 
-    supabase
-      .from('gallery_photos')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .then(({ data }) => {
-        if (data) setPhotos(data as GalleryPhoto[]);
+    getDocs(query(collection(db, 'gallery_photos'), orderBy('created_at', 'desc')))
+      .then((snap) => {
+        setPhotos(
+          snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<GalleryPhoto, 'id'>),
+            created_at: toIsoString(d.data().created_at),
+          }))
+        );
         setLoading(false);
-      });
+      })
+      .catch(() => setLoading(false));
   }, []);
 
   const categories = ['All', ...Array.from(new Set(photos.map((p) => p.category)))];

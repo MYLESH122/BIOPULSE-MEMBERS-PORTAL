@@ -22,7 +22,13 @@ import {
   FileDown,
   Printer,
 } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import { db, isFirebaseConfigured } from '../lib/firebase-config';
+import {
+  doc,
+  serverTimestamp,
+  updateDoc,
+  uploadFileToStorage,
+} from '../lib/firebaseService';
 import { demoStore, fileToDataUrl } from '../lib/localDemoStore';
 import { downloadMemberIdHtml } from '../lib/exportHtml';
 import { BIOPULSE_LOGO } from '../lib/logo';
@@ -236,22 +242,17 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
 
       let nextPhotoUrl = currentMember.photo_url;
       if (editPhotoFile) {
-        if (!supabase) {
+        if (!isFirebaseConfigured) {
           nextPhotoUrl = await fileToDataUrl(editPhotoFile);
         } else {
           const ext = editPhotoFile.name.split('.').pop() || 'jpg';
-          const path = `members/${Date.now()}-${crypto.randomUUID()}.${ext}`;
-          const { error: upErr } = await supabase.storage
-            .from('public-media')
-            .upload(path, editPhotoFile);
-          if (upErr) throw new Error(upErr.message);
-          const { data: pub } = supabase.storage.from('public-media').getPublicUrl(path);
-          nextPhotoUrl = pub.publicUrl;
+          const path = `public-media/members/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+          nextPhotoUrl = await uploadFileToStorage(path, editPhotoFile);
         }
       }
 
       let updated: Member;
-      if (!supabase) {
+      if (!isFirebaseConfigured || !db) {
         updated = demoStore.saveMember({
           id: currentMember.id,
           member_code: editCode.trim(),
@@ -263,22 +264,24 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
           email: memberEmail ?? undefined,
         });
       } else {
-        const { data, error: updErr } = await supabase
-          .from('members')
-          .update({
-            member_code: editCode.trim(),
-            name: editName.trim(),
-            designation: editDesignation.trim(),
-            department: editDepartment.trim(),
-            photo_url: nextPhotoUrl,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', currentMember.id)
-          .select()
-          .single();
+        await updateDoc(doc(db, 'users', currentMember.id), {
+          member_code: editCode.trim(),
+          full_name: editName.trim(),
+          designation: editDesignation.trim(),
+          department: editDepartment.trim(),
+          photo_url: nextPhotoUrl,
+          updated_at: serverTimestamp(),
+        });
 
-        if (updErr) throw new Error(updErr.message);
-        updated = data as Member;
+        updated = {
+          ...currentMember,
+          member_code: editCode.trim(),
+          name: editName.trim(),
+          designation: editDesignation.trim(),
+          department: editDepartment.trim(),
+          photo_url: nextPhotoUrl,
+          updated_at: new Date().toISOString(),
+        };
       }
 
       setCurrentMember(updated);

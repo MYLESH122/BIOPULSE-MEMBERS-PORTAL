@@ -1,6 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import { Save, Trash2, Mail, CheckCircle2, Loader2, MessageSquare } from 'lucide-react';
-import { supabase } from '../../lib/supabase';
+import { db, isFirebaseConfigured } from '../../lib/firebase-config';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  toIsoString,
+} from '../../lib/firebaseService';
 import { DEFAULT_CONTACT_INFO, demoStore } from '../../lib/localDemoStore';
 import type { ContactInfo, ContactMessage } from '../../types/database';
 
@@ -13,7 +25,7 @@ export const ContactTab: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
 
   const loadData = async () => {
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       setInfo(demoStore.getContactInfo());
       setMessages(demoStore.getContactMessages());
       setLoading(false);
@@ -21,17 +33,27 @@ export const ContactTab: React.FC = () => {
     }
 
     setLoading(true);
-    const [{ data: settingsData }, { data: msgData, error: msgErr }] = await Promise.all([
-      supabase.from('site_settings').select('value').eq('key', 'contact_info').maybeSingle(),
-      supabase.from('contact_messages').select('*').order('created_at', { ascending: false }),
-    ]);
+    try {
+      const [settingsSnap, msgSnap] = await Promise.all([
+        getDoc(doc(db, 'company_settings', 'contact_info')),
+        getDocs(query(collection(db, 'contact_messages'), orderBy('created_at', 'desc'))),
+      ]);
 
-    if (settingsData?.value) {
-      setInfo({ ...DEFAULT_CONTACT_INFO, ...(settingsData.value as Partial<ContactInfo>) });
+      if (settingsSnap.exists()) {
+        setInfo({ ...DEFAULT_CONTACT_INFO, ...(settingsSnap.data() as Partial<ContactInfo>) });
+      }
+      setMessages(
+        msgSnap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<ContactMessage, 'id'>),
+          created_at: toIsoString(d.data().created_at),
+        }))
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load contact settings.');
+    } finally {
+      setLoading(false);
     }
-    if (msgErr) setError(msgErr.message);
-    if (msgData) setMessages(msgData as ContactMessage[]);
-    setLoading(false);
   };
 
   useEffect(() => {
@@ -52,18 +74,17 @@ export const ContactTab: React.FC = () => {
         location: info.location.trim(),
       };
 
-      if (!supabase) {
+      if (!isFirebaseConfigured || !db) {
         demoStore.saveContactInfo(cleaned);
         setSaved(true);
         return;
       }
 
-      const { error: upsertErr } = await supabase.from('site_settings').upsert({
-        key: 'contact_info',
-        value: cleaned,
-        updated_at: new Date().toISOString(),
-      });
-      if (upsertErr) throw new Error(upsertErr.message);
+      await setDoc(
+        doc(db, 'company_settings', 'contact_info'),
+        { ...cleaned, updated_at: serverTimestamp() },
+        { merge: true }
+      );
       setSaved(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save contact details.');
@@ -74,19 +95,21 @@ export const ContactTab: React.FC = () => {
 
   const handleDeleteMessage = async (id: string) => {
     if (!window.confirm('Delete this contact message?')) return;
-    if (!supabase) {
+    if (!isFirebaseConfigured || !db) {
       demoStore.deleteContactMessage(id);
       await loadData();
       return;
     }
-    const { error: delErr } = await supabase.from('contact_messages').delete().eq('id', id);
-    if (delErr) setError(delErr.message);
-    else await loadData();
+    try {
+      await deleteDoc(doc(db, 'contact_messages', id));
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete message.');
+    }
   };
 
   return (
     <div className="space-y-8">
-      {/* Editable Contact Info Form */}
       <form
         onSubmit={handleSaveInfo}
         className="rounded-2xl border border-slate-200 bg-slate-50/70 p-6 space-y-4"
@@ -168,7 +191,6 @@ export const ContactTab: React.FC = () => {
         </div>
       </form>
 
-      {/* Incoming Contact Messages */}
       <div>
         <div className="flex items-center gap-2">
           <MessageSquare className="h-4 w-4 text-[#164a75]" />

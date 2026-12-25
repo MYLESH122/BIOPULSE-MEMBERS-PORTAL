@@ -10,12 +10,16 @@ export interface AdminUser {
 
 export interface JoinRequest {
   id: string;
+  user_id?: string | null;
   name: string;
   email: string;
   phone: string;
   department: string;
   college_name?: string;
   year_of_study?: string;
+  qualification?: string;
+  skills?: string;
+  interests?: string;
   photo_path: string | null;
   introduction: string;
   status: 'pending' | 'accepted' | 'rejected';
@@ -33,6 +37,9 @@ export interface Member {
   department: string;
   college_name?: string | null;
   year_of_study?: string | null;
+  qualification?: string | null;
+  skills?: string | null;
+  interests?: string | null;
   photo_url: string | null;
   bio: string | null;
   join_request_id: string | null;

@@ -1,5 +1,10 @@
 # Dependencies
 node_modules
+functions/node_modules
+
+# Firebase secrets
+functions/serviceAccountKey.json
+.firebase
 
 # Build output
 dist
