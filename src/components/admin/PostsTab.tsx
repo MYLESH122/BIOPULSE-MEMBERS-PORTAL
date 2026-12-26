@@ -1,19 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Pencil, Trash2, X, Loader2 } from 'lucide-react';
-import { db, isFirebaseConfigured } from '../../lib/firebase-config';
 import {
-  addDoc,
-  collection,
-  deleteDoc,
-  doc,
-  getDocs,
-  orderBy,
-  query,
-  serverTimestamp,
-  toIsoString,
-  updateDoc,
-  uploadFileToStorage,
-} from '../../lib/firebaseService';
+  formatSupabaseError,
+  isSupabaseConfigured,
+  supabase,
+  uploadFileToBucket,
+} from '../../lib/supabase';
 import { demoStore, fileToDataUrl } from '../../lib/localDemoStore';
 import { useAuth } from '../../context/AuthContext';
 import type { Post } from '../../types/database';
@@ -34,7 +26,7 @@ export const PostsTab: React.FC = () => {
   const [saving, setSaving] = useState(false);
 
   const loadPosts = async () => {
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       setPosts(demoStore.getPosts());
       setLoading(false);
       return;
@@ -42,19 +34,14 @@ export const PostsTab: React.FC = () => {
 
     setLoading(true);
     try {
-      const snap = await getDocs(
-        query(collection(db, 'posts'), orderBy('created_at', 'desc'))
-      );
-      setPosts(
-        snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<Post, 'id'>),
-          created_at: toIsoString(d.data().created_at),
-          updated_at: toIsoString(d.data().updated_at),
-        }))
-      );
+      const { data, error: pErr } = await supabase
+        .from('posts')
+        .select('*')
+        .order('created_at', { ascending: false });
+      if (pErr) throw pErr;
+      setPosts((data || []) as Post[]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load posts.');
+      setError(formatSupabaseError(err, 'Failed to load posts.'));
     } finally {
       setLoading(false);
     }
@@ -62,6 +49,15 @@ export const PostsTab: React.FC = () => {
 
   useEffect(() => {
     loadPosts();
+    if (!isSupabaseConfigured || !supabase) return;
+    const client = supabase;
+    const channel = client
+      .channel('admin-posts-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'posts' }, loadPosts)
+      .subscribe();
+    return () => {
+      client.removeChannel(channel);
+    };
   }, []);
 
   const openCreate = () => {
@@ -90,7 +86,7 @@ export const PostsTab: React.FC = () => {
     setError(null);
 
     try {
-      if (!isFirebaseConfigured || !db) {
+      if (!isSupabaseConfigured || !supabase) {
         let coverUrl = editing?.cover_url ?? null;
         if (coverFile) {
           coverUrl = await fileToDataUrl(coverFile);
@@ -112,8 +108,8 @@ export const PostsTab: React.FC = () => {
       let coverUrl = editing?.cover_url ?? null;
       if (coverFile) {
         const ext = coverFile.name.split('.').pop() || 'jpg';
-        const path = `public-media/posts/${Date.now()}-${crypto.randomUUID()}.${ext}`;
-        coverUrl = await uploadFileToStorage(path, coverFile);
+        const path = `posts/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+        coverUrl = await uploadFileToBucket('public-media', path, coverFile);
       }
 
       const payload = {
@@ -123,22 +119,24 @@ export const PostsTab: React.FC = () => {
         published,
         cover_url: coverUrl,
         author_id: adminProfile?.id ?? memberProfile?.id ?? null,
-        updated_at: serverTimestamp(),
+        updated_at: new Date().toISOString(),
       };
 
       if (editing) {
-        await updateDoc(doc(db, 'posts', editing.id), payload);
+        const { error: updErr } = await supabase
+          .from('posts')
+          .update(payload)
+          .eq('id', editing.id);
+        if (updErr) throw updErr;
       } else {
-        await addDoc(collection(db, 'posts'), {
-          ...payload,
-          created_at: serverTimestamp(),
-        });
+        const { error: insErr } = await supabase.from('posts').insert([payload]);
+        if (insErr) throw insErr;
       }
 
       setModalOpen(false);
       await loadPosts();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save post.');
+      setError(formatSupabaseError(err, 'Failed to save post.'));
     } finally {
       setSaving(false);
     }
@@ -146,16 +144,17 @@ export const PostsTab: React.FC = () => {
 
   const handleDelete = async (p: Post) => {
     if (!window.confirm(`Delete post "${p.title}"?`)) return;
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       demoStore.deletePost(p.id);
       await loadPosts();
       return;
     }
     try {
-      await deleteDoc(doc(db, 'posts', p.id));
+      const { error: delErr } = await supabase.from('posts').delete().eq('id', p.id);
+      if (delErr) throw delErr;
       await loadPosts();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete post.');
+      setError(formatSupabaseError(err, 'Failed to delete post.'));
     }
   };
 

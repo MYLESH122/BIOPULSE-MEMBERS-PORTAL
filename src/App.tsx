@@ -20,6 +20,7 @@ import { TeamPage } from './pages/TeamPage';
 import { GalleryPage } from './pages/GalleryPage';
 import { ContactPage } from './pages/ContactPage';
 import { JoinPage } from './pages/JoinPage';
+import { CustomerPortalPage } from './pages/CustomerPortalPage';
 import { AdminLoginPage } from './pages/AdminLoginPage';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
 
@@ -39,6 +40,7 @@ export const App: React.FC = () => {
               <Route path="/gallery" element={<GalleryPage />} />
               <Route path="/contact" element={<ContactPage />} />
               <Route path="/join" element={<JoinPage />} />
+              <Route path="/customer" element={<CustomerPortalPage />} />
               <Route path="/admin/login" element={<AdminLoginPage />} />
               <Route path="/admin" element={<AdminDashboardPage />} />
             </Routes>

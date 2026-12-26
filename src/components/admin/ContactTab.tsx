@@ -1,18 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Save, Trash2, Mail, CheckCircle2, Loader2, MessageSquare } from 'lucide-react';
-import { db, isFirebaseConfigured } from '../../lib/firebase-config';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  toIsoString,
-} from '../../lib/firebaseService';
+import { formatSupabaseError, isSupabaseConfigured, supabase } from '../../lib/supabase';
 import { DEFAULT_CONTACT_INFO, demoStore } from '../../lib/localDemoStore';
 import type { ContactInfo, ContactMessage } from '../../types/database';
 
@@ -25,7 +13,7 @@ export const ContactTab: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
 
   const loadData = async () => {
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       setInfo(demoStore.getContactInfo());
       setMessages(demoStore.getContactMessages());
       setLoading(false);
@@ -34,23 +22,22 @@ export const ContactTab: React.FC = () => {
 
     setLoading(true);
     try {
-      const [settingsSnap, msgSnap] = await Promise.all([
-        getDoc(doc(db, 'company_settings', 'contact_info')),
-        getDocs(query(collection(db, 'contact_messages'), orderBy('created_at', 'desc'))),
+      const [settingsRes, msgRes] = await Promise.all([
+        supabase.from('company_settings').select('*').eq('id', 'contact_info').maybeSingle(),
+        supabase
+          .from('contact_messages')
+          .select('*')
+          .order('created_at', { ascending: false }),
       ]);
 
-      if (settingsSnap.exists()) {
-        setInfo({ ...DEFAULT_CONTACT_INFO, ...(settingsSnap.data() as Partial<ContactInfo>) });
+      if (settingsRes.data) {
+        setInfo({ ...DEFAULT_CONTACT_INFO, ...(settingsRes.data as Partial<ContactInfo>) });
       }
-      setMessages(
-        msgSnap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<ContactMessage, 'id'>),
-          created_at: toIsoString(d.data().created_at),
-        }))
-      );
+      if (msgRes.data) {
+        setMessages(msgRes.data as ContactMessage[]);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load contact settings.');
+      setError(formatSupabaseError(err, 'Failed to load contact settings.'));
     } finally {
       setLoading(false);
     }
@@ -58,6 +45,16 @@ export const ContactTab: React.FC = () => {
 
   useEffect(() => {
     loadData();
+    if (!isSupabaseConfigured || !supabase) return;
+    const client = supabase;
+    const channel = client
+      .channel('admin-contact-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'company_settings' }, loadData)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'contact_messages' }, loadData)
+      .subscribe();
+    return () => {
+      client.removeChannel(channel);
+    };
   }, []);
 
   const handleSaveInfo = async (e: React.FormEvent) => {
@@ -74,20 +71,19 @@ export const ContactTab: React.FC = () => {
         location: info.location.trim(),
       };
 
-      if (!isFirebaseConfigured || !db) {
+      if (!isSupabaseConfigured || !supabase) {
         demoStore.saveContactInfo(cleaned);
         setSaved(true);
         return;
       }
 
-      await setDoc(
-        doc(db, 'company_settings', 'contact_info'),
-        { ...cleaned, updated_at: serverTimestamp() },
-        { merge: true }
-      );
+      const { error: upsertErr } = await supabase
+        .from('company_settings')
+        .upsert([{ id: 'contact_info', ...cleaned, updated_at: new Date().toISOString() }]);
+      if (upsertErr) throw upsertErr;
       setSaved(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save contact details.');
+      setError(formatSupabaseError(err, 'Failed to save contact details.'));
     } finally {
       setSaving(false);
     }
@@ -95,16 +91,17 @@ export const ContactTab: React.FC = () => {
 
   const handleDeleteMessage = async (id: string) => {
     if (!window.confirm('Delete this contact message?')) return;
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       demoStore.deleteContactMessage(id);
       await loadData();
       return;
     }
     try {
-      await deleteDoc(doc(db, 'contact_messages', id));
+      const { error: delErr } = await supabase.from('contact_messages').delete().eq('id', id);
+      if (delErr) throw delErr;
       await loadData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete message.');
+      setError(formatSupabaseError(err, 'Failed to delete message.'));
     }
   };
 

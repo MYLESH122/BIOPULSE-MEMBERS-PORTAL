@@ -1,19 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Pencil, Trash2, X, Loader2 } from 'lucide-react';
-import { db, isFirebaseConfigured } from '../../lib/firebase-config';
 import {
-  addDoc,
-  collection,
-  deleteDoc,
-  doc,
-  getDocs,
-  orderBy,
-  query,
-  serverTimestamp,
-  toIsoString,
-  updateDoc,
-  uploadFileToStorage,
-} from '../../lib/firebaseService';
+  formatSupabaseError,
+  isSupabaseConfigured,
+  supabase,
+  uploadFileToBucket,
+} from '../../lib/supabase';
 import { demoStore, fileToDataUrl } from '../../lib/localDemoStore';
 import type { GalleryPhoto } from '../../types/database';
 
@@ -31,7 +23,7 @@ export const GalleryTab: React.FC = () => {
   const [saving, setSaving] = useState(false);
 
   const loadPhotos = async () => {
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       setPhotos(demoStore.getGallery());
       setLoading(false);
       return;
@@ -39,18 +31,14 @@ export const GalleryTab: React.FC = () => {
 
     setLoading(true);
     try {
-      const snap = await getDocs(
-        query(collection(db, 'gallery_photos'), orderBy('created_at', 'desc'))
-      );
-      setPhotos(
-        snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<GalleryPhoto, 'id'>),
-          created_at: toIsoString(d.data().created_at),
-        }))
-      );
+      const { data, error: gErr } = await supabase
+        .from('gallery_photos')
+        .select('*')
+        .order('created_at', { ascending: false });
+      if (gErr) throw gErr;
+      setPhotos((data || []) as GalleryPhoto[]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load gallery.');
+      setError(formatSupabaseError(err, 'Failed to load gallery.'));
     } finally {
       setLoading(false);
     }
@@ -58,6 +46,15 @@ export const GalleryTab: React.FC = () => {
 
   useEffect(() => {
     loadPhotos();
+    if (!isSupabaseConfigured || !supabase) return;
+    const client = supabase;
+    const channel = client
+      .channel('admin-gallery-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'gallery_photos' }, loadPhotos)
+      .subscribe();
+    return () => {
+      client.removeChannel(channel);
+    };
   }, []);
 
   const openCreate = () => {
@@ -88,7 +85,7 @@ export const GalleryTab: React.FC = () => {
     setSaving(true);
     setError(null);
     try {
-      if (!isFirebaseConfigured || !db) {
+      if (!isSupabaseConfigured || !supabase) {
         let imageUrl = editing?.image_url ?? '';
         if (file) {
           imageUrl = await fileToDataUrl(file);
@@ -108,31 +105,37 @@ export const GalleryTab: React.FC = () => {
       let imageUrl = editing?.image_url ?? '';
       if (file) {
         const ext = file.name.split('.').pop() || 'jpg';
-        const path = `public-media/gallery/${Date.now()}-${crypto.randomUUID()}.${ext}`;
-        imageUrl = await uploadFileToStorage(path, file);
+        const path = `gallery/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+        imageUrl = await uploadFileToBucket('public-media', path, file);
       }
 
       if (editing) {
-        await updateDoc(doc(db, 'gallery_photos', editing.id), {
-          title: title.trim(),
-          category: category.trim(),
-          caption: caption.trim() || null,
-          image_url: imageUrl,
-        });
+        const { error: updErr } = await supabase
+          .from('gallery_photos')
+          .update({
+            title: title.trim(),
+            category: category.trim(),
+            caption: caption.trim() || null,
+            image_url: imageUrl,
+          })
+          .eq('id', editing.id);
+        if (updErr) throw updErr;
       } else {
-        await addDoc(collection(db, 'gallery_photos'), {
-          title: title.trim(),
-          category: category.trim(),
-          caption: caption.trim() || null,
-          image_url: imageUrl,
-          created_at: serverTimestamp(),
-        });
+        const { error: insErr } = await supabase.from('gallery_photos').insert([
+          {
+            title: title.trim(),
+            category: category.trim(),
+            caption: caption.trim() || null,
+            image_url: imageUrl,
+          },
+        ]);
+        if (insErr) throw insErr;
       }
 
       setModalOpen(false);
       await loadPhotos();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save photo.');
+      setError(formatSupabaseError(err, 'Failed to save photo.'));
     } finally {
       setSaving(false);
     }
@@ -140,16 +143,17 @@ export const GalleryTab: React.FC = () => {
 
   const handleDelete = async (p: GalleryPhoto) => {
     if (!window.confirm(`Delete photo "${p.title}"?`)) return;
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       demoStore.deleteGalleryPhoto(p.id);
       await loadPhotos();
       return;
     }
     try {
-      await deleteDoc(doc(db, 'gallery_photos', p.id));
+      const { error: delErr } = await supabase.from('gallery_photos').delete().eq('id', p.id);
+      if (delErr) throw delErr;
       await loadPhotos();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete photo.');
+      setError(formatSupabaseError(err, 'Failed to delete photo.'));
     }
   };
 

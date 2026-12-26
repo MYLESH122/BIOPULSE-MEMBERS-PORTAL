@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Cpu, Eye, AudioWaveform, Activity } from 'lucide-react';
-import { db, isFirebaseConfigured } from '../lib/firebase-config';
-import { collection, getDocs, orderBy, query, toIsoString } from '../lib/firebaseService';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { demoStore } from '../lib/localDemoStore';
 import { DEFAULT_PROJECTS } from '../lib/defaultData';
 import type { Project } from '../types/database';
@@ -17,24 +16,32 @@ export const ProjectsPage: React.FC = () => {
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
 
   useEffect(() => {
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       setProjects(demoStore.getProjects());
       return;
     }
-    getDocs(query(collection(db, 'projects'), orderBy('created_at', 'asc')))
-      .then((snap) => {
-        if (!snap.empty) {
-          setProjects(
-            snap.docs.map((d) => ({
-              id: d.id,
-              ...(d.data() as Omit<Project, 'id'>),
-              created_at: toIsoString(d.data().created_at),
-              updated_at: toIsoString(d.data().updated_at),
-            }))
-          );
-        }
-      })
-      .catch(() => {});
+    const client = supabase;
+    const loadProjects = () => {
+      client
+        .from('projects')
+        .select('*')
+        .order('created_at', { ascending: true })
+        .then(({ data }) => {
+          if (data && data.length > 0) {
+            setProjects(data as Project[]);
+          }
+        });
+    };
+
+    loadProjects();
+    const channel = client
+      .channel('public-projects-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'projects' }, loadProjects)
+      .subscribe();
+
+    return () => {
+      client.removeChannel(channel);
+    };
   }, []);
 
   const categories = ['All', ...Array.from(new Set(projects.map((p) => p.category)))];

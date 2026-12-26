@@ -1,21 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import { Check, X, Mail, Phone, Clock, Loader2, IdCard } from 'lucide-react';
-import { db, isFirebaseConfigured } from '../../lib/firebase-config';
 import {
-  approveJoinRequestFirebase,
-  collection,
-  getDocs,
-  getStorageDownloadUrl,
-  mapJoinRequestDoc,
-  orderBy,
-  query,
-  rejectJoinRequestFirebase,
-} from '../../lib/firebaseService';
+  formatSupabaseError,
+  getStorageSignedOrPublicUrl,
+  isSupabaseConfigured,
+  mapJoinRequestRow,
+  mapUserRowToMember,
+  supabase,
+} from '../../lib/supabase';
 import { demoStore } from '../../lib/localDemoStore';
+import { useAuth } from '../../context/AuthContext';
 import type { JoinRequest, Member } from '../../types/database';
 import { IdCardPreview } from '../IdCardPreview';
 
 export const JoinRequestsTab: React.FC = () => {
+  const { adminProfile } = useAuth();
   const [requests, setRequests] = useState<JoinRequest[]>([]);
   const [signedUrls, setSignedUrls] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
@@ -29,7 +28,7 @@ export const JoinRequestsTab: React.FC = () => {
   const [issuedCard, setIssuedCard] = useState<{ member: Member; email: string } | null>(null);
 
   const loadRequests = async () => {
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       const rows = demoStore.getRequests();
       setRequests(rows);
       const urlMap: Record<string, string> = {};
@@ -41,13 +40,15 @@ export const JoinRequestsTab: React.FC = () => {
       return;
     }
 
-    setLoading(true);
     try {
-      const snap = await getDocs(
-        query(collection(db, 'join_requests'), orderBy('created_at', 'desc'))
-      );
-      const rows = snap.docs.map((d) => mapJoinRequestDoc(d.id, d.data()));
+      const { data, error: fetchErr } = await supabase
+        .from('join_requests')
+        .select('*')
+        .order('created_at', { ascending: false });
+      if (fetchErr) throw fetchErr;
+      const rows = (data || []).map((r) => mapJoinRequestRow(r as Record<string, unknown>));
       setRequests(rows);
+      setLoading(false);
 
       const urlMap: Record<string, string> = {};
       await Promise.all(
@@ -55,22 +56,32 @@ export const JoinRequestsTab: React.FC = () => {
           .filter((r) => Boolean(r.photo_path))
           .map(async (r) => {
             try {
-              urlMap[r.id] = await getStorageDownloadUrl(r.photo_path!);
+              urlMap[r.id] = await getStorageSignedOrPublicUrl('profile-photos', r.photo_path!);
             } catch {
-              // Ignore missing file
+              // Ignore missing photo
             }
           })
       );
       setSignedUrls(urlMap);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load join requests.');
-    } finally {
+      setError(formatSupabaseError(err, 'Failed to load join requests.'));
       setLoading(false);
     }
   };
 
   useEffect(() => {
     loadRequests();
+    if (!isSupabaseConfigured || !supabase) return;
+
+    const client = supabase;
+    const channel = client
+      .channel('join-requests-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'join_requests' }, loadRequests)
+      .subscribe();
+
+    return () => {
+      client.removeChannel(channel);
+    };
   }, []);
 
   const handleAccept = async (e: React.FormEvent) => {
@@ -81,7 +92,7 @@ export const JoinRequestsTab: React.FC = () => {
     setError(null);
 
     try {
-      if (!isFirebaseConfigured || !db) {
+      if (!isSupabaseConfigured || !supabase) {
         const result = demoStore.acceptRequest(acceptTarget.id, designation.trim());
         setIssuedCard(result);
         setAcceptTarget(null);
@@ -91,28 +102,29 @@ export const JoinRequestsTab: React.FC = () => {
       }
 
       const publicPhotoUrl = signedUrls[acceptTarget.id] || acceptTarget.photo_path || null;
-      const member = await approveJoinRequestFirebase(
-        acceptTarget.id,
-        designation.trim(),
-        publicPhotoUrl
-      );
+      const { data: userRow, error: rpcErr } = await supabase.rpc('approve_join_request_rpc', {
+        p_request_id: acceptTarget.id,
+        p_designation: designation.trim(),
+        p_photo_url: publicPhotoUrl,
+      });
+      if (rpcErr) throw rpcErr;
 
       setIssuedCard({
-        member,
+        member: mapUserRowToMember(userRow as Record<string, unknown>),
         email: acceptTarget.email,
       });
       setAcceptTarget(null);
       setDesignation('');
       await loadRequests();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to accept request.');
+      setError(formatSupabaseError(err, 'Failed to accept request.'));
     } finally {
       setProcessingId(null);
     }
   };
 
   const handleReject = async (req: JoinRequest) => {
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       demoStore.rejectRequest(req.id);
       await loadRequests();
       return;
@@ -120,10 +132,24 @@ export const JoinRequestsTab: React.FC = () => {
     setProcessingId(req.id);
     setError(null);
     try {
-      await rejectJoinRequestFirebase(req.id);
+      const { error: rejErr } = await supabase
+        .from('join_requests')
+        .update({
+          status: 'rejected',
+          reviewed_by: adminProfile?.id || null,
+          reviewed_at: new Date().toISOString(),
+        })
+        .eq('id', req.id);
+      if (rejErr) throw rejErr;
+      if (req.user_id) {
+        await supabase
+          .from('profiles')
+          .update({ approval_status: 'rejected', is_active: false })
+          .eq('id', req.user_id);
+      }
       await loadRequests();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to reject request.');
+      setError(formatSupabaseError(err, 'Failed to reject request.'));
     } finally {
       setProcessingId(null);
     }
@@ -303,8 +329,8 @@ export const JoinRequestsTab: React.FC = () => {
       )}
 
       {issuedCard && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/75 p-4 backdrop-blur-sm">
-          <div className="relative my-8 w-full max-w-3xl rounded-3xl bg-white p-6 shadow-2xl">
+        <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-950/75 p-4 py-6 backdrop-blur-sm">
+          <div className="relative my-auto max-h-[90vh] w-full max-w-4xl overflow-y-auto rounded-3xl bg-white p-6 shadow-2xl">
             <button
               type="button"
               onClick={() => setIssuedCard(null)}

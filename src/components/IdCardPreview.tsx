@@ -22,13 +22,12 @@ import {
   FileDown,
   Printer,
 } from 'lucide-react';
-import { db, isFirebaseConfigured } from '../lib/firebase-config';
 import {
-  doc,
-  serverTimestamp,
-  updateDoc,
-  uploadFileToStorage,
-} from '../lib/firebaseService';
+  formatSupabaseError,
+  isSupabaseConfigured,
+  supabase,
+  uploadFileToBucket,
+} from '../lib/supabase';
 import { demoStore, fileToDataUrl } from '../lib/localDemoStore';
 import { downloadMemberIdHtml } from '../lib/exportHtml';
 import { BIOPULSE_LOGO } from '../lib/logo';
@@ -41,14 +40,17 @@ interface CustomDetail {
 }
 
 interface CardTemplate {
+  cardStyle: 'biopulse-official' | 'pvc-executive' | 'classic';
   brandTitle: string;
   badgeText: string;
   tagline: string;
   termsText: string;
   signatoryTitle: string;
   signatorySubtitle: string;
+  signatureImage: string | null;
   address: string;
   phone: string;
+  emergencyContact: string;
   email: string;
   primaryColor: string;
   secondaryColor: string;
@@ -65,16 +67,19 @@ interface CardTemplate {
 }
 
 const DEFAULT_TEMPLATE: CardTemplate = {
+  cardStyle: 'biopulse-official',
   brandTitle: 'BIOPULSE',
   badgeText: 'VERIFIED',
   tagline: 'Pulse of Innovation • Future of Technology',
   termsText:
-    'This card is the property of BioPulse and is valid only for the authorized member listed on the front. Non-transferable.',
-  signatoryTitle: 'Authorized Signatory',
-  signatorySubtitle: 'Founder / Co-Founder / CEO',
-  address: 'Biomedical & AI Research Hub',
-  phone: '+1 (555) 019-2040',
-  email: 'contact@biopulse.tech',
+    'This card is the property of BIOPULSE and must be worn while on duty. It is non-transferable and must be returned upon termination of employment. If found, please return to the address above.',
+  signatoryTitle: 'Authorized Signature',
+  signatorySubtitle: 'Founder and Chairman / Founder and Vice Chairman / CEO',
+  signatureImage: null,
+  address: 'Erode, Tamil Nadu',
+  phone: '+91 8667051285',
+  emergencyContact: '+91 8667051285',
+  email: 'biopulse23112026@gmail.com',
   primaryColor: '#164a75',
   secondaryColor: '#48a583',
   accentColor: '#d9786c',
@@ -89,7 +94,85 @@ const DEFAULT_TEMPLATE: CardTemplate = {
   customDetails: [],
 };
 
-const TEMPLATE_STORAGE_KEY = 'biopulse_id_card_template_v2';
+function getPvcRoleHeadline(designation: string): string {
+  const d = (designation || '').trim();
+  const lower = d.toLowerCase();
+  if (
+    lower === 'founder and chairman' ||
+    lower === 'founder & chairman' ||
+    lower === 'chairman' ||
+    lower === 'founder'
+  ) {
+    return 'CHAIRMAN';
+  }
+  if (
+    lower === 'founder and vice chairman' ||
+    lower === 'founder & vice-chairman' ||
+    lower === 'vice-chairman' ||
+    lower === 'vice chairman' ||
+    lower === 'vice chair' ||
+    lower === 'vice_chairman'
+  ) {
+    return 'VICE CHAIRMAN';
+  }
+  if (lower === 'founder & ceo' || lower === 'ceo') {
+    return 'CEO';
+  }
+  return d ? d.toUpperCase() : 'MEMBER';
+}
+
+const TEMPLATE_STORAGE_KEY = 'biopulse_id_card_template_v4';
+
+const QrCodeSvg: React.FC<{ value: string; size?: number }> = ({ value, size = 48 }) => {
+  // Deterministic 21x21 QR-style verification matrix with 3 finder patterns
+  const grid = 21;
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const isFinder = (r: number, c: number) => {
+    const inTopLeft = r < 7 && c < 7;
+    const inTopRight = r < 7 && c >= grid - 7;
+    const inBottomLeft = r >= grid - 7 && c < 7;
+    if (!inTopLeft && !inTopRight && !inBottomLeft) return null;
+    const lr = r >= grid - 7 ? r - (grid - 7) : r;
+    const lc = c >= grid - 7 ? c - (grid - 7) : c;
+    if (lr === 0 || lr === 6 || lc === 0 || lc === 6) return true;
+    if (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4) return true;
+    return false;
+  };
+  const cells: React.ReactNode[] = [];
+  for (let r = 0; r < grid; r++) {
+    for (let c = 0; c < grid; c++) {
+      const f = isFinder(r, c);
+      let dark = false;
+      if (f !== null) {
+        dark = f;
+      } else if ((r === 7 && c < 8) || (c === 7 && r < 8) || (r === 7 && c >= grid - 8) || (c === 7 && r >= grid - 8)) {
+        dark = false;
+      } else {
+        const bit = ((hash >>> ((r * 7 + c * 13) % 24)) ^ (r * 31 + c * 17)) & 1;
+        dark = bit === 1;
+      }
+      if (dark) {
+        cells.push(<rect key={`${r}-${c}`} x={c} y={r} width={1} height={1} fill="#0F172A" />);
+      }
+    }
+  }
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox={`0 0 ${grid} ${grid}`}
+      shapeRendering="crispEdges"
+      aria-label={`QR verification code for ${value}`}
+    >
+      <rect width={grid} height={grid} fill="#ffffff" />
+      {cells}
+    </svg>
+  );
+};
 
 function loadSavedTemplate(fallbackEmail: string, fallbackAddress: string): CardTemplate {
   try {
@@ -123,8 +206,8 @@ interface IdCardPreviewProps {
 export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
   member,
   memberEmail,
-  contactEmail = 'contact@biopulse.tech',
-  contactLocation = 'Biomedical & AI Research Hub',
+  contactEmail = 'biopulse23112026@gmail.com',
+  contactLocation = 'Erode, Tamil Nadu',
   canEdit = false,
   onMemberUpdated,
 }) => {
@@ -135,12 +218,44 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
   const [template, setTemplate] = useState<CardTemplate>(() =>
     loadSavedTemplate(contactEmail, contactLocation)
   );
-  const [customIssuedDate, setCustomIssuedDate] = useState(() =>
-    new Date(member.created_at || Date.now()).toLocaleDateString('en-US', {
-      year: 'numeric',
-      month: 'short',
-      day: 'numeric',
-    })
+  const getExtrasKey = (id: string) => `biopulse_id_card_extras_${id}`;
+
+  const loadMemberExtras = (m: Member) => {
+    const defaultDate = new Date(m.created_at || Date.now()).toLocaleDateString('en-GB');
+    try {
+      const raw = localStorage.getItem(getExtrasKey(m.id));
+      if (!raw) {
+        return {
+          issuedDate: defaultDate,
+          bloodGroup: 'O+',
+          memberContact: template.phone,
+        };
+      }
+      const parsed = JSON.parse(raw) as Partial<{
+        issuedDate: string;
+        bloodGroup: string;
+        memberContact: string;
+      }>;
+      return {
+        issuedDate: m.joining_date || parsed.issuedDate || defaultDate,
+        bloodGroup: m.blood_group || parsed.bloodGroup || 'O+',
+        memberContact: m.phone || parsed.memberContact || template.phone,
+      };
+    } catch {
+      return {
+        issuedDate: m.joining_date || defaultDate,
+        bloodGroup: m.blood_group || 'O+',
+        memberContact: m.phone || template.phone,
+      };
+    }
+  };
+
+  const [customIssuedDate, setCustomIssuedDate] = useState(
+    () => loadMemberExtras(member).issuedDate
+  );
+  const [bloodGroup, setBloodGroup] = useState(() => loadMemberExtras(member).bloodGroup);
+  const [memberContact, setMemberContact] = useState(
+    () => loadMemberExtras(member).memberContact
   );
 
   const [editing, setEditing] = useState(false);
@@ -168,14 +283,19 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
     setEditCode(member.member_code);
     setEditPhotoPreview(member.photo_url);
     setEditPhotoFile(null);
-    setCustomIssuedDate(
-      new Date(member.created_at || Date.now()).toLocaleDateString('en-US', {
-        year: 'numeric',
-        month: 'short',
-        day: 'numeric',
-      })
-    );
-  }, [member]);
+    const extras = loadMemberExtras(member);
+    setCustomIssuedDate(extras.issuedDate);
+    setBloodGroup(extras.bloodGroup);
+    setMemberContact(extras.memberContact);
+  }, [
+    member.id,
+    member.name,
+    member.designation,
+    member.department,
+    member.member_code,
+    member.photo_url,
+    member.created_at,
+  ]);
 
   const displayName = editing ? editName : currentMember.name;
   const displayDesignation = editing ? editDesignation : currentMember.designation;
@@ -199,6 +319,17 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
     if (!file) return;
     setEditPhotoFile(file);
     setEditPhotoPreview(URL.createObjectURL(file));
+  };
+
+  const handleSignaturePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const dataUrl = await fileToDataUrl(file);
+      setTemplate((prev) => ({ ...prev, signatureImage: dataUrl, showSignatory: true }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load signature image.');
+    }
   };
 
   const handleAddCustomDetail = () => {
@@ -234,25 +365,42 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
 
   const handleSaveCard = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!editName.trim() || !editDesignation.trim() || !editCode.trim()) {
+      setError('Name, Designation, and Member ID cannot be empty.');
+      return;
+    }
+
     setSavingEdit(true);
     setError(null);
 
     try {
-      localStorage.setItem(TEMPLATE_STORAGE_KEY, JSON.stringify(template));
+      try {
+        localStorage.setItem(TEMPLATE_STORAGE_KEY, JSON.stringify(template));
+        localStorage.setItem(
+          getExtrasKey(currentMember.id),
+          JSON.stringify({
+            issuedDate: customIssuedDate.trim(),
+            bloodGroup: bloodGroup.trim() || 'O+',
+            memberContact: memberContact.trim() || template.phone,
+          })
+        );
+      } catch (storageErr) {
+        console.warn('Could not persist card template to localStorage:', storageErr);
+      }
 
-      let nextPhotoUrl = currentMember.photo_url;
+      let nextPhotoUrl = editPhotoPreview === null ? null : currentMember.photo_url;
       if (editPhotoFile) {
-        if (!isFirebaseConfigured) {
+        if (!isSupabaseConfigured) {
           nextPhotoUrl = await fileToDataUrl(editPhotoFile);
         } else {
           const ext = editPhotoFile.name.split('.').pop() || 'jpg';
-          const path = `public-media/members/${Date.now()}-${crypto.randomUUID()}.${ext}`;
-          nextPhotoUrl = await uploadFileToStorage(path, editPhotoFile);
+          const path = `members/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+          nextPhotoUrl = await uploadFileToBucket('public-media', path, editPhotoFile);
         }
       }
 
       let updated: Member;
-      if (!isFirebaseConfigured || !db) {
+      if (!isSupabaseConfigured || !supabase) {
         updated = demoStore.saveMember({
           id: currentMember.id,
           member_code: editCode.trim(),
@@ -264,14 +412,22 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
           email: memberEmail ?? undefined,
         });
       } else {
-        await updateDoc(doc(db, 'users', currentMember.id), {
-          member_code: editCode.trim(),
-          full_name: editName.trim(),
-          designation: editDesignation.trim(),
-          department: editDepartment.trim(),
-          photo_url: nextPhotoUrl,
-          updated_at: serverTimestamp(),
-        });
+        const { error: updErr } = await supabase
+          .from('profiles')
+          .update({
+            employee_id: editCode.trim(),
+            full_name: editName.trim(),
+            designation: editDesignation.trim(),
+            department: editDepartment.trim(),
+            blood_group: bloodGroup.trim() || 'O+',
+            joining_date: customIssuedDate.trim(),
+            phone: memberContact.trim(),
+            emergency_phone: template.emergencyContact.trim(),
+            photo_url: nextPhotoUrl,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', currentMember.id);
+        if (updErr) throw updErr;
 
         updated = {
           ...currentMember,
@@ -290,7 +446,7 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
       setEditing(false);
       onMemberUpdated?.(updated);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save ID card changes.');
+      setError(formatSupabaseError(err, 'Failed to save ID card changes.'));
     } finally {
       setSavingEdit(false);
     }
@@ -334,15 +490,14 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
         toPng(backRef.current, { cacheBust: true, pixelRatio: 3, backgroundColor: '#ffffff' }),
       ]);
 
-      const pdf = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
-      // Place Front & Back cards side by side on A4
-      pdf.setFontSize(14);
-      pdf.text(`BioPulse Official Member ID — ${displayCode}`, 14, 16);
-      pdf.addImage(frontPng, 'PNG', 20, 26, 86, 140);
-      pdf.addImage(backPng, 'PNG', 120, 26, 86, 140);
+      // Standard CR80 PVC ID Card dimensions: 54mm x 85.6mm (Front = Page 1, Back = Page 2)
+      const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: [54, 85.6] });
+      pdf.addImage(frontPng, 'PNG', 0, 0, 54, 85.6);
+      pdf.addPage([54, 85.6], 'portrait');
+      pdf.addImage(backPng, 'PNG', 0, 0, 54, 85.6);
 
       const slugName = displayName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-      pdf.save(`${displayCode}-${slugName}-id-card.pdf`);
+      pdf.save(`${displayCode}-${slugName}-pvc-id-card.pdf`);
       setDownloadedSide('pdf');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to generate PDF ID card.');
@@ -489,14 +644,50 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
                       className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs"
                     />
                   </div>
-                  <div>
+                    <div>
                     <label className="block text-[11px] font-bold text-slate-700">
-                      Issued Date
+                      Issued Date (DOJ)
                     </label>
                     <input
                       type="text"
                       value={customIssuedDate}
                       onChange={(e) => setCustomIssuedDate(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      Blood Group
+                    </label>
+                    <input
+                      type="text"
+                      value={bloodGroup}
+                      onChange={(e) => setBloodGroup(e.target.value)}
+                      placeholder="O+"
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      Member Contact
+                    </label>
+                    <input
+                      type="text"
+                      value={memberContact}
+                      onChange={(e) => setMemberContact(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      Emergency Contact (Back)
+                    </label>
+                    <input
+                      type="text"
+                      value={template.emergencyContact}
+                      onChange={(e) =>
+                        setTemplate({ ...template, emergencyContact: e.target.value })
+                      }
                       className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
                     />
                   </div>
@@ -740,6 +931,39 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
                     </div>
                   </div>
 
+                  {/* Founder & Chairman Signature Upload */}
+                  <div className="rounded-xl border border-slate-200 bg-white p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-[11px] font-bold text-slate-700">
+                        Founder &amp; Chairman Signature (கையெழுத்து)
+                      </label>
+                      {template.signatureImage && (
+                        <button
+                          type="button"
+                          onClick={() => setTemplate({ ...template, signatureImage: null })}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-600 hover:underline"
+                        >
+                          <Trash2 className="h-3 w-3" /> Remove Signature
+                        </button>
+                      )}
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center gap-3">
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={handleSignaturePick}
+                        className="block text-[11px] text-slate-600 file:mr-2.5 file:rounded-lg file:border-0 file:bg-[#164a75]/10 file:px-3 file:py-1 file:text-[11px] file:font-bold file:text-[#164a75]"
+                      />
+                      {template.signatureImage && (
+                        <img
+                          src={template.signatureImage}
+                          alt="Founder and Chairman Signature Preview"
+                          className="h-9 max-w-[130px] rounded border border-slate-200 bg-slate-50 object-contain px-2 py-0.5"
+                        />
+                      )}
+                    </div>
+                  </div>
+
                   <div>
                     <label className="block text-[11px] font-bold text-slate-700">
                       Back Terms &amp; Return Notice
@@ -783,6 +1007,26 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
 
                   <div className="flex flex-wrap items-center gap-4">
                     <label className="flex items-center gap-1.5 text-[11px] font-bold text-slate-700">
+                      Card Style:
+                      <select
+                        value={template.cardStyle}
+                        onChange={(e) =>
+                          setTemplate({
+                            ...template,
+                            cardStyle: e.target.value as
+                              | 'biopulse-official'
+                              | 'pvc-executive'
+                              | 'classic',
+                          })
+                        }
+                        className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold"
+                      >
+                        <option value="biopulse-official">BioPulse Official (Light)</option>
+                        <option value="pvc-executive">PVC Executive (Dark)</option>
+                        <option value="classic">Classic (Light)</option>
+                      </select>
+                    </label>
+                    <label className="flex items-center gap-1.5 text-[11px] font-bold text-slate-700">
                       Primary:
                       <input
                         type="color"
@@ -822,7 +1066,23 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
                 </div>
               )}
 
-              <div className="flex justify-end pt-1">
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditing(false);
+                    setError(null);
+                    setEditName(currentMember.name);
+                    setEditDesignation(currentMember.designation);
+                    setEditDepartment(currentMember.department);
+                    setEditCode(currentMember.member_code);
+                    setEditPhotoPreview(currentMember.photo_url);
+                    setEditPhotoFile(null);
+                  }}
+                  className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                >
+                  Cancel
+                </button>
                 <button
                   type="submit"
                   disabled={savingEdit}
@@ -847,8 +1107,234 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
         {/* FRONT SIDE */}
         <div className="flex flex-col items-center gap-3">
           <span className="text-[11px] font-bold tracking-widest text-slate-500 uppercase">
-            Front Side
+            Front Side (PVC CR80 • 54×85.6mm)
           </span>
+          {template.cardStyle === 'biopulse-official' ? (
+            <div
+              ref={frontRef}
+              className="relative flex h-[524px] w-[330px] flex-col justify-between overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl"
+            >
+              {/* Faint BioPulse Logo Watermark behind photo */}
+              <img
+                src={BIOPULSE_LOGO}
+                alt=""
+                aria-hidden="true"
+                className="pointer-events-none absolute top-[155px] left-1/2 w-[310px] -translate-x-1/2 opacity-[0.14] select-none"
+              />
+
+              <div className="relative z-10 flex flex-1 flex-col items-center px-5 pt-2.5">
+                {/* Top Centered BioPulse Logo */}
+                <img
+                  src={BIOPULSE_LOGO}
+                  alt="BioPulse"
+                  className="h-[76px] w-auto object-contain"
+                />
+
+                {/* Bold Position Headline directly below Logo (CEO / CHAIRMAN / VICE CHAIRMAN / Member Position) */}
+                {template.showDesignation && (
+                  <p
+                    className="mt-1 text-center font-black tracking-wider uppercase leading-tight"
+                    style={{
+                      color: template.primaryColor,
+                      fontSize:
+                        getPvcRoleHeadline(displayDesignation).length > 16
+                          ? '15px'
+                          : getPvcRoleHeadline(displayDesignation).length > 11
+                            ? '19px'
+                            : '23px',
+                    }}
+                  >
+                    {getPvcRoleHeadline(displayDesignation)}
+                  </p>
+                )}
+
+                {/* Centered Portrait with Blue-Green Gradient Frame */}
+                <div
+                  className="mt-1.5 h-[96px] w-[82px] rounded-xl p-[2.5px] shadow-md"
+                  style={{
+                    background: `linear-gradient(135deg, ${template.primaryColor}, ${template.secondaryColor})`,
+                  }}
+                >
+                  <div className="flex h-full w-full items-center justify-center overflow-hidden rounded-[9px] bg-slate-100">
+                    {displayPhoto ? (
+                      <img
+                        src={displayPhoto}
+                        alt={displayName}
+                        crossOrigin="anonymous"
+                        className="h-full w-full object-cover object-top"
+                      />
+                    ) : (
+                      <span
+                        className="text-2xl font-extrabold"
+                        style={{ color: template.primaryColor }}
+                      >
+                        {initials || 'BP'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Employee Full Name & Separate Department */}
+                <div className="mt-2 w-full text-center">
+                  <h3 className="text-[18px] font-extrabold leading-tight tracking-tight text-[#0F172A]">
+                    {displayName}
+                  </h3>
+                  {template.showDepartment && displayDepartment && (
+                    <p
+                      className="mt-0.5 text-[10.5px] font-semibold leading-snug"
+                      style={{ color: template.secondaryColor }}
+                    >
+                      {displayDepartment}
+                    </p>
+                  )}
+                </div>
+
+                {/* 4-Row Details Table */}
+                <div className="mt-2 w-full px-1 text-[10.5px]">
+                  <div className="grid grid-cols-[104px_1fr] items-center border-b border-slate-200 py-1">
+                    <span className="font-semibold text-slate-800">Employee ID:</span>
+                    <span className="font-mono font-bold text-[#0F172A]">{displayCode}</span>
+                  </div>
+                  <div className="grid grid-cols-[104px_1fr] items-center border-b border-slate-200 py-1">
+                    <span className="font-semibold text-slate-800">Blood Group:</span>
+                    <span className="font-semibold text-[#0F172A]">{bloodGroup}</span>
+                  </div>
+                  <div className="grid grid-cols-[104px_1fr] items-center border-b border-slate-200 py-1">
+                    <span className="font-semibold text-slate-800">Date of Joining:</span>
+                    <span className="font-semibold text-[#0F172A]">{customIssuedDate}</span>
+                  </div>
+                  <div className="grid grid-cols-[104px_1fr] items-center py-1">
+                    <span className="font-semibold text-slate-800">Contact:</span>
+                    <span className="font-semibold text-[#0F172A]">
+                      {memberContact || template.phone}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Bottom QR Code + Stepped Diagonal Footer */}
+              <div className="relative z-10 shrink-0">
+                <div className="flex items-end justify-start px-5 pb-2.5">
+                  <div className="rounded border border-slate-200 bg-white p-0.5">
+                    <QrCodeSvg value={`BIOPULSE:${displayCode}:${displayName}`} size={44} />
+                  </div>
+                </div>
+                <svg
+                  viewBox="0 0 330 16"
+                  className="block h-4 w-full"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                >
+                  <defs>
+                    <linearGradient id="bpDiagFront1" x1="0" y1="0" x2="1" y2="0">
+                      <stop offset="0%" stopColor={template.primaryColor} />
+                      <stop offset="100%" stopColor={template.secondaryColor} />
+                    </linearGradient>
+                  </defs>
+                  <polygon points="0,7 224,7 216,16 0,16" fill="url(#bpDiagFront1)" />
+                  <polygon points="229,0 330,0 330,16 218,16" fill="url(#bpDiagFront1)" />
+                </svg>
+              </div>
+            </div>
+          ) : template.cardStyle === 'pvc-executive' ? (
+            <div
+              ref={frontRef}
+              style={{
+                background: `linear-gradient(165deg, #0b192c 0%, ${template.primaryColor} 54%, #0D9488 100%)`,
+              }}
+              className="relative flex h-[524px] w-[330px] flex-col justify-between overflow-hidden rounded-3xl border border-white/20 px-5 pt-3.5 pb-4 text-white shadow-2xl"
+            >
+              {/* Subtle Radial Highlight */}
+              <div
+                className="pointer-events-none absolute -top-16 -right-16 h-52 w-52 rounded-full opacity-25 blur-2xl"
+                style={{ backgroundColor: template.secondaryColor }}
+              />
+
+              {/* Lanyard Slot + Centered Large Brand Logo */}
+              <div className="relative z-10 flex flex-col items-center">
+                <div className="mb-2 h-2.5 w-12 rounded-full border border-white/30 bg-slate-950/50 shadow-inner" />
+                {template.badgeText && (
+                  <span className="absolute top-0 right-0 rounded-full border border-white/20 bg-white/10 px-2 py-0.5 text-[8px] font-bold tracking-wider text-white uppercase backdrop-blur-sm">
+                    {template.badgeText}
+                  </span>
+                )}
+
+                <div className="flex flex-col items-center border-b border-white/15 pb-2 w-full">
+                  <div className="flex h-16 w-16 items-center justify-center rounded-full bg-white p-1 shadow-lg ring-4 ring-white/20">
+                    <img
+                      src={BIOPULSE_LOGO}
+                      alt="BioPulse"
+                      className="h-full w-full rounded-full object-contain"
+                    />
+                  </div>
+                  <p className="mt-1.5 text-sm font-extrabold tracking-widest text-white">
+                    {template.brandTitle}
+                  </p>
+                </div>
+
+                {/* Bold Dynamic Role Headline (CHAIRMAN / VICE-CHAIRMAN / CEO / etc.) */}
+                {template.showDesignation && (
+                  <div className="mt-2 text-center">
+                    <h2
+                      className="font-black tracking-wide uppercase leading-none text-white drop-shadow-md"
+                      style={{
+                        fontSize:
+                          getPvcRoleHeadline(displayDesignation).length > 13
+                            ? '19px'
+                            : getPvcRoleHeadline(displayDesignation).length > 10
+                              ? '23px'
+                              : '28px',
+                      }}
+                    >
+                      {getPvcRoleHeadline(displayDesignation)}
+                    </h2>
+                  </div>
+                )}
+              </div>
+
+              {/* Centered Cutout-Style Portrait with Crisp White Outline */}
+              <div className="relative z-10 flex flex-1 items-center justify-center py-1">
+                <div className="relative h-44 w-36 overflow-hidden rounded-2xl border-4 border-white bg-slate-900 shadow-[0_14px_34px_rgba(0,0,0,0.45)]">
+                  {displayPhoto ? (
+                    <img
+                      src={displayPhoto}
+                      alt={displayName}
+                      crossOrigin="anonymous"
+                      className="h-full w-full object-cover object-top"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center bg-slate-800">
+                      <span className="text-4xl font-black tracking-wider text-white/90">
+                        {initials || 'BP'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Bottom Nameplate & Member ID */}
+              <div className="relative z-10 rounded-2xl border border-white/15 bg-slate-950/55 px-3.5 py-2 text-center backdrop-blur-sm">
+                <h3 className="text-lg font-extrabold tracking-tight text-white leading-snug">
+                  {displayName}
+                </h3>
+                {template.showDesignation && (
+                  <p className="text-[11px] font-bold text-teal-300">
+                    {displayDesignation}
+                  </p>
+                )}
+                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 border-t border-white/10 pt-1.5 text-[9.5px]">
+                  <span className="shrink-0 font-mono font-extrabold tracking-wider text-white">
+                    {displayCode}
+                  </span>
+                  {template.showDepartment && (
+                    <span className="flex-1 text-right font-semibold leading-tight text-slate-200 whitespace-normal break-words">
+                      {displayDepartment}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : (
           <div
             ref={frontRef}
             className="relative flex h-[540px] w-[330px] flex-col justify-between overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-xl"
@@ -963,6 +1449,7 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
               <div className="h-2 w-full" style={gradientStyle} />
             </div>
           </div>
+          )}
 
           <button
             type="button"
@@ -985,29 +1472,139 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
         {/* BACK SIDE */}
         <div className="flex flex-col items-center gap-3">
           <span className="text-[11px] font-bold tracking-widest text-slate-500 uppercase">
-            Back Side
+            Back Side (PVC CR80 • 54×85.6mm)
           </span>
+          {template.cardStyle === 'biopulse-official' ? (
+            <div
+              ref={backRef}
+              className="relative flex h-[524px] w-[330px] flex-col justify-between overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl"
+            >
+              {/* Inner subtle rounded frame matching uploaded Back mockup */}
+              <div
+                className="pointer-events-none absolute inset-2.5 rounded-xl border"
+                style={{ borderColor: `${template.primaryColor}55` }}
+              />
+
+              {/* Faint BioPulse watermark in center */}
+              <img
+                src={BIOPULSE_LOGO}
+                alt=""
+                aria-hidden="true"
+                className="pointer-events-none absolute top-[185px] left-1/2 w-[290px] -translate-x-1/2 opacity-[0.13] select-none"
+              />
+
+              <div className="relative z-10 flex flex-1 flex-col px-6 pt-5">
+                {/* Top Centered BioPulse Logo */}
+                <div className="flex justify-center">
+                  <img
+                    src={BIOPULSE_LOGO}
+                    alt="BioPulse"
+                    className="h-24 w-auto object-contain"
+                  />
+                </div>
+
+                {/* Company Address, Official Contact, Emergency Contact, Terms */}
+                <div className="mt-3 space-y-2.5 text-[11px] leading-snug text-slate-800">
+                  {template.showAddress && (
+                    <div>
+                      <p className="text-xs font-extrabold text-[#0F172A]">Company Address:</p>
+                      <p className="mt-0.5 text-slate-700">{template.address}</p>
+                    </div>
+                  )}
+
+                  {(template.showEmail || template.showPhone) && (
+                    <div>
+                      <p className="text-xs font-extrabold text-[#0F172A]">Official Contact:</p>
+                      <p className="mt-0.5 break-words text-slate-700">
+                        {[
+                          template.showEmail ? template.email : '',
+                          template.showPhone ? template.phone : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' | ')}
+                      </p>
+                    </div>
+                  )}
+
+                  <div>
+                    <p className="text-xs font-extrabold text-[#0F172A]">Emergency Contact:</p>
+                    <p className="mt-0.5 text-slate-700">
+                      {template.emergencyContact || template.phone}
+                    </p>
+                  </div>
+
+                  {template.showTerms && (
+                    <div>
+                      <p className="text-xs font-extrabold text-[#0F172A]">
+                        Terms &amp; Conditions
+                      </p>
+                      <p className="mt-0.5 text-[10.5px] leading-relaxed text-slate-700">
+                        {template.termsText}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Bottom Authorized Signature + Stepped Diagonal Footer */}
+              <div className="relative z-10 shrink-0">
+                {template.showSignatory && (
+                  <div className="flex items-end justify-end px-6 pb-3.5">
+                    <div className="text-center">
+                      {template.signatureImage && (
+                        <img
+                          src={template.signatureImage}
+                          alt="Founder and Chairman Signature"
+                          className="mx-auto mb-0.5 h-6 max-w-[110px] object-contain"
+                        />
+                      )}
+                      <div className="w-28 border-t border-slate-400 pt-0.5">
+                        <p className="text-[9.5px] font-semibold text-slate-800">
+                          {template.signatoryTitle}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                <svg
+                  viewBox="0 0 330 16"
+                  className="block h-4 w-full"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                >
+                  <defs>
+                    <linearGradient id="bpDiagBack1" x1="0" y1="0" x2="1" y2="0">
+                      <stop offset="0%" stopColor={template.primaryColor} />
+                      <stop offset="100%" stopColor={template.secondaryColor} />
+                    </linearGradient>
+                  </defs>
+                  <polygon points="0,7 224,7 216,16 0,16" fill="url(#bpDiagBack1)" />
+                  <polygon points="229,0 330,0 330,16 218,16" fill="url(#bpDiagBack1)" />
+                </svg>
+              </div>
+            </div>
+          ) : (
           <div
             ref={backRef}
-            className="relative flex h-[540px] w-[330px] flex-col justify-between overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-xl"
+            className="relative flex h-[524px] w-[330px] flex-col justify-between overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-xl"
           >
-            {/* Top Strip with Centered Large Logo */}
-            <div>
-              <div className="h-2.5 w-full" style={gradientStyle} />
-              <div className="flex flex-col items-center border-b border-slate-100 px-6 py-3.5 text-center">
+            {/* Top Strip with Centered Logo */}
+            <div className="flex min-h-0 flex-1 flex-col">
+              <div className="h-2 w-full shrink-0" style={gradientStyle} />
+              <div className="flex shrink-0 flex-col items-center border-b border-slate-100 px-4 py-2.5 text-center">
                 <img
                   src={BIOPULSE_LOGO}
                   alt="BioPulse"
-                  className="h-14 w-14 rounded-full bg-white object-contain p-0.5 shadow-sm ring-2 ring-[#164a75]/20"
+                  className="h-11 w-11 rounded-full bg-white object-contain p-0.5 shadow-sm ring-2 ring-[#164a75]/20"
                 />
                 <span
-                  className="mt-1 text-sm font-extrabold tracking-widest"
+                  className="mt-1 text-xs font-extrabold tracking-widest"
                   style={{ color: template.primaryColor }}
                 >
                   {template.brandTitle}
                 </span>
                 <span
-                  className="font-mono text-xs font-bold"
+                  className="font-mono text-[11px] font-bold"
                   style={{ color: template.primaryColor }}
                 >
                   {displayCode}
@@ -1015,22 +1612,22 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
               </div>
 
               {/* Verification & Details */}
-              <div className="space-y-3 px-6 py-3.5">
+              <div className="flex-1 space-y-2 overflow-hidden px-4 py-2.5">
                 <div
-                  className="rounded-2xl border p-3"
+                  className="rounded-xl border p-2.5"
                   style={{
                     borderColor: `${template.secondaryColor}40`,
                     backgroundColor: `${template.secondaryColor}12`,
                   }}
                 >
                   <div
-                    className="flex items-center gap-2 text-xs font-bold"
+                    className="flex items-center gap-1.5 text-[11px] font-bold"
                     style={{ color: template.primaryColor }}
                   >
-                    <ShieldCheck className="h-4 w-4" style={{ color: template.secondaryColor }} />
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" style={{ color: template.secondaryColor }} />
                     Official Credentials
                   </div>
-                  <div className="mt-1.5 space-y-0.5 text-[11px] text-slate-600">
+                  <div className="mt-1 space-y-0.5 text-[10px] leading-snug text-slate-600">
                     <p>
                       <span className="font-semibold text-slate-800">Holder:</span> {displayName}
                     </p>
@@ -1061,7 +1658,7 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
                 </div>
 
                 {template.showTerms && (
-                  <div className="space-y-1 text-[10.5px] leading-relaxed text-slate-600">
+                  <div className="space-y-0.5 text-[9.5px] leading-snug text-slate-600">
                     <p className="font-bold tracking-wider text-slate-800 uppercase">
                       Terms &amp; Return Notice
                     </p>
@@ -1071,17 +1668,17 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
 
                 {/* Company Contact & Address Info */}
                 {(template.showEmail || template.showPhone || template.showAddress) && (
-                  <div className="space-y-1 rounded-2xl border border-slate-200 bg-slate-50 p-2.5 text-[10.5px] text-slate-700">
+                  <div className="space-y-0.5 rounded-xl border border-slate-200 bg-slate-50 p-2 text-[9.5px] leading-snug text-slate-700">
                     {template.showEmail && template.email && (
                       <p className="flex items-center gap-1.5">
-                        <Mail className="h-3.5 w-3.5 shrink-0" style={{ color: template.accentColor }} />
+                        <Mail className="h-3 w-3 shrink-0" style={{ color: template.accentColor }} />
                         <span className="truncate">{template.email}</span>
                       </p>
                     )}
                     {template.showPhone && template.phone && (
                       <p className="flex items-center gap-1.5">
                         <Phone
-                          className="h-3.5 w-3.5 shrink-0"
+                          className="h-3 w-3 shrink-0"
                           style={{ color: template.primaryColor }}
                         />
                         <span>{template.phone}</span>
@@ -1090,7 +1687,7 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
                     {template.showAddress && template.address && (
                       <p className="flex items-start gap-1.5">
                         <MapPin
-                          className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                          className="mt-0.5 h-3 w-3 shrink-0"
                           style={{ color: template.secondaryColor }}
                         />
                         <span>{template.address}</span>
@@ -1098,7 +1695,7 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
                     )}
                     <p className="flex items-center gap-1.5">
                       <Globe
-                        className="h-3.5 w-3.5 shrink-0"
+                        className="h-3 w-3 shrink-0"
                         style={{ color: template.primaryColor }}
                       />
                       <span className="truncate">{template.tagline}</span>
@@ -1109,25 +1706,35 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
             </div>
 
             {/* Authorized Signatory & Bottom Gradient */}
-            <div>
+            <div className="shrink-0">
               {template.showSignatory && (
-                <div className="px-6 pb-2.5 text-center">
-                  <div className="mx-auto w-40 border-t border-slate-300 pt-1">
-                    <p className="text-[10px] font-bold tracking-wider text-slate-700 uppercase">
+                <div className="px-4 pb-1.5 text-center">
+                  {template.signatureImage && (
+                    <img
+                      src={template.signatureImage}
+                      alt="Founder and Chairman Signature"
+                      className="mx-auto mb-0.5 h-7 max-w-[140px] object-contain"
+                    />
+                  )}
+                  <div className="mx-auto w-52 border-t border-slate-300 pt-1">
+                    <p className="text-[9.5px] font-bold tracking-wider text-slate-700 uppercase">
                       {template.signatoryTitle}
                     </p>
-                    <p className="text-[9px] text-slate-400">{template.signatorySubtitle}</p>
+                    <p className="text-[8px] leading-tight text-slate-400">
+                      {template.signatorySubtitle}
+                    </p>
                   </div>
                 </div>
               )}
               <div
                 style={gradientStyle}
-                className="px-6 py-2.5 text-center text-[9px] font-semibold tracking-widest text-white uppercase"
+                className="px-4 py-2 text-center text-[9px] font-bold tracking-wider text-white uppercase"
               >
                 {template.brandTitle} Official Identity Card
               </div>
             </div>
           </div>
+          )}
 
           <button
             type="button"

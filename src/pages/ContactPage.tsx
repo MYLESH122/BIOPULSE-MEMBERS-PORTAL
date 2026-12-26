@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Mail, MapPin, Phone, Send, CheckCircle2, RefreshCw } from 'lucide-react';
-import { db, isFirebaseConfigured } from '../lib/firebase-config';
-import { addDoc, collection, doc, getDoc, serverTimestamp } from '../lib/firebaseService';
+import { formatSupabaseError, isSupabaseConfigured, supabase } from '../lib/supabase';
 import { DEFAULT_CONTACT_INFO, demoStore } from '../lib/localDemoStore';
 import type { ContactInfo } from '../types/database';
 import {
@@ -25,17 +24,33 @@ export const ContactPage: React.FC = () => {
   const [contactInfo, setContactInfo] = useState<ContactInfo>(DEFAULT_CONTACT_INFO);
 
   useEffect(() => {
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       setContactInfo(demoStore.getContactInfo());
       return;
     }
-    getDoc(doc(db, 'company_settings', 'contact_info'))
-      .then((snap) => {
-        if (snap.exists()) {
-          setContactInfo({ ...DEFAULT_CONTACT_INFO, ...(snap.data() as Partial<ContactInfo>) });
-        }
-      })
-      .catch(() => {});
+    const client = supabase;
+    const loadContact = () => {
+      client
+        .from('company_settings')
+        .select('*')
+        .eq('id', 'contact_info')
+        .maybeSingle()
+        .then(({ data }) => {
+          if (data) {
+            setContactInfo({ ...DEFAULT_CONTACT_INFO, ...(data as Partial<ContactInfo>) });
+          }
+        });
+    };
+
+    loadContact();
+    const channel = client
+      .channel('contact-settings-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'company_settings' }, loadContact)
+      .subscribe();
+
+    return () => {
+      client.removeChannel(channel);
+    };
   }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -54,7 +69,7 @@ export const ContactPage: React.FC = () => {
       return;
     }
 
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       demoStore.addContactMessage({
         name: name.trim(),
         email: email.trim(),
@@ -64,16 +79,18 @@ export const ContactPage: React.FC = () => {
     } else {
       setSubmitting(true);
       try {
-        await addDoc(collection(db, 'contact_messages'), {
-          name: name.trim(),
-          email: email.trim(),
-          subject: subject.trim(),
-          message: message.trim(),
-          created_at: serverTimestamp(),
-        });
+        const { error: insertErr } = await supabase.from('contact_messages').insert([
+          {
+            name: name.trim(),
+            email: email.trim(),
+            subject: subject.trim(),
+            message: message.trim(),
+          },
+        ]);
+        if (insertErr) throw insertErr;
       } catch (err) {
         setSubmitting(false);
-        setError(err instanceof Error ? err.message : 'Failed to send message.');
+        setError(formatSupabaseError(err, 'Failed to send message.'));
         return;
       }
       setSubmitting(false);

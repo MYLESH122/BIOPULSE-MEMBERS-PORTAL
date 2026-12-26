@@ -1,19 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Pencil, Trash2, IdCard, X, Loader2, Search, Eye, EyeOff, KeyRound } from 'lucide-react';
-import { db, isFirebaseConfigured } from '../../lib/firebase-config';
 import {
-  addDoc,
-  collection,
-  deleteDoc,
-  doc,
-  getDocs,
-  mapUserDocToMember,
-  query,
-  serverTimestamp,
-  updateDoc,
-  uploadFileToStorage,
-  where,
-} from '../../lib/firebaseService';
+  formatSupabaseError,
+  isSupabaseConfigured,
+  mapUserRowToMember,
+  supabase,
+  uploadFileToBucket,
+} from '../../lib/supabase';
 import { demoStore, fileToDataUrl } from '../../lib/localDemoStore';
 import { DEPARTMENTS, type Member, type MemberContact } from '../../types/database';
 import { IdCardPreview } from '../IdCardPreview';
@@ -41,7 +34,7 @@ export const MembersTab: React.FC = () => {
   const [cardMember, setCardMember] = useState<Member | null>(null);
 
   const loadMembers = async () => {
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       setMembers(demoStore.getMembers());
       setContacts(demoStore.getMemberContacts());
       setCredentials(demoStore.getMemberAccountsMap());
@@ -51,23 +44,26 @@ export const MembersTab: React.FC = () => {
 
     setLoading(true);
     try {
-      const snap = await getDocs(
-        query(collection(db, 'users'), where('status', '==', 'approved'))
-      );
-      const list = snap.docs.map((d) => mapUserDocToMember(d.id, d.data()));
+      const { data, error: mErr } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('approval_status', 'approved')
+        .order('employee_id', { ascending: true });
+      if (mErr) throw mErr;
+      const rows = data || [];
+      const list = rows.map((r) => mapUserRowToMember(r as Record<string, unknown>));
       const contactMap: Record<string, MemberContact> = {};
-      snap.docs.forEach((d) => {
-        const data = d.data();
-        contactMap[d.id] = {
-          member_id: d.id,
-          email: data.email ? String(data.email) : null,
-          phone: data.phone ? String(data.phone) : null,
+      rows.forEach((r) => {
+        contactMap[String(r.id)] = {
+          member_id: String(r.id),
+          email: r.email ? String(r.email) : null,
+          phone: r.phone ? String(r.phone) : null,
         };
       });
       setMembers(list);
       setContacts(contactMap);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load members.');
+      setError(formatSupabaseError(err, 'Failed to load members.'));
     } finally {
       setLoading(false);
     }
@@ -75,6 +71,17 @@ export const MembersTab: React.FC = () => {
 
   useEffect(() => {
     loadMembers();
+    if (!isSupabaseConfigured || !supabase) return;
+
+    const client = supabase;
+    const channel = client
+      .channel('admin-members-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, loadMembers)
+      .subscribe();
+
+    return () => {
+      client.removeChannel(channel);
+    };
   }, []);
 
   const openCreate = () => {
@@ -107,7 +114,7 @@ export const MembersTab: React.FC = () => {
     setError(null);
 
     try {
-      if (!isFirebaseConfigured || !db) {
+      if (!isSupabaseConfigured || !supabase) {
         let photoUrl = editing?.photo_url ?? null;
         if (photoFile) {
           photoUrl = await fileToDataUrl(photoFile);
@@ -130,46 +137,46 @@ export const MembersTab: React.FC = () => {
       let photoUrl = editing?.photo_url ?? null;
       if (photoFile) {
         const ext = photoFile.name.split('.').pop() || 'jpg';
-        const path = `public-media/members/${Date.now()}-${crypto.randomUUID()}.${ext}`;
-        photoUrl = await uploadFileToStorage(path, photoFile);
+        const path = `members/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+        photoUrl = await uploadFileToBucket('public-media', path, photoFile);
       }
 
       if (editing) {
-        await updateDoc(doc(db, 'users', editing.id), {
-          full_name: name.trim(),
-          designation: designation.trim(),
-          department,
-          bio: bio.trim() || null,
-          photo_url: photoUrl,
-          email: email.trim() || '',
-          updated_at: serverTimestamp(),
-        });
+        const { error: updErr } = await supabase
+          .from('profiles')
+          .update({
+            full_name: name.trim(),
+            designation: designation.trim(),
+            department,
+            bio: bio.trim() || null,
+            photo_url: photoUrl,
+            email: email.trim() || '',
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', editing.id);
+        if (updErr) throw updErr;
       } else {
-        const yr = new Date().getUTCFullYear();
-        const code = `BP-${yr}-${String(members.length + 1).padStart(4, '0')}`;
-        await addDoc(collection(db, 'users'), {
-          member_code: code,
-          full_name: name.trim(),
-          designation: designation.trim(),
-          department,
-          bio: bio.trim() || null,
-          photo_url: photoUrl,
-          email: email.trim() || '',
-          role: ['Founder', 'Co-Founder', 'CEO'].includes(designation.trim())
-            ? designation.trim()
-            : 'Member',
-          status: 'approved',
-          is_active: true,
-          joining_date: new Date().toISOString().slice(0, 10),
-          created_at: serverTimestamp(),
-          updated_at: serverTimestamp(),
-        });
+        const { error: insErr } = await supabase.from('profiles').insert([
+          {
+            id: crypto.randomUUID(),
+            full_name: name.trim(),
+            designation: designation.trim(),
+            department,
+            bio: bio.trim() || null,
+            photo_url: photoUrl,
+            email: email.trim() || `${Date.now()}@biopulse.tech`,
+            role: 'member',
+            approval_status: 'approved',
+            is_active: true,
+          },
+        ]);
+        if (insErr) throw insErr;
       }
 
       setModalOpen(false);
       await loadMembers();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save member.');
+      setError(formatSupabaseError(err, 'Failed to save member.'));
     } finally {
       setSaving(false);
     }
@@ -177,16 +184,17 @@ export const MembersTab: React.FC = () => {
 
   const handleDelete = async (m: Member) => {
     if (!window.confirm(`Delete member ${m.name} (${m.member_code})?`)) return;
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       demoStore.deleteMember(m.id);
       await loadMembers();
       return;
     }
     try {
-      await deleteDoc(doc(db, 'users', m.id));
+      const { error: delErr } = await supabase.from('profiles').delete().eq('id', m.id);
+      if (delErr) throw delErr;
       await loadMembers();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete member.');
+      setError(formatSupabaseError(err, 'Failed to delete member.'));
     }
   };
 
@@ -315,7 +323,7 @@ export const MembersTab: React.FC = () => {
                             </div>
                           ) : (
                             <span className="text-[11px] text-slate-400">
-                              {isFirebaseConfigured ? 'Encrypted (Firebase Auth)' : 'No password set'}
+                              {isSupabaseConfigured ? 'Managed in Supabase Auth' : 'No password set'}
                             </span>
                           )}
                         </div>
@@ -486,8 +494,8 @@ export const MembersTab: React.FC = () => {
       )}
 
       {cardMember && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-slate-950/75 p-4 backdrop-blur-sm">
-          <div className="relative my-8 w-full max-w-3xl rounded-3xl bg-white p-6 shadow-2xl">
+        <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-950/75 p-4 py-6 backdrop-blur-sm">
+          <div className="relative my-auto max-h-[90vh] w-full max-w-4xl overflow-y-auto rounded-3xl bg-white p-6 shadow-2xl">
             <button
               type="button"
               onClick={() => setCardMember(null)}

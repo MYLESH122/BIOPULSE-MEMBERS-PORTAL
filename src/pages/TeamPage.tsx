@@ -1,14 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Users, BadgeCheck, UserPlus } from 'lucide-react';
-import { db, isFirebaseConfigured } from '../lib/firebase-config';
-import {
-  collection,
-  getDocs,
-  mapUserDocToMember,
-  query,
-  where,
-} from '../lib/firebaseService';
+import { isSupabaseConfigured, mapUserRowToMember, supabase } from '../lib/supabase';
 import { demoStore } from '../lib/localDemoStore';
 import type { Member } from '../types/database';
 
@@ -18,24 +11,35 @@ export const TeamPage: React.FC = () => {
   const [deptFilter, setDeptFilter] = useState('All');
 
   useEffect(() => {
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       setMembers(demoStore.getMembers().filter((m) => m.is_active));
       setLoading(false);
       return;
     }
 
-    getDocs(
-      query(
-        collection(db, 'users'),
-        where('status', '==', 'approved'),
-        where('is_active', '==', true)
-      )
-    )
-      .then((snap) => {
-        setMembers(snap.docs.map((d) => mapUserDocToMember(d.id, d.data())));
-        setLoading(false);
-      })
-      .catch(() => setLoading(false));
+    const client = supabase;
+    const loadTeam = () => {
+      client
+        .from('profiles')
+        .select('*')
+        .eq('is_active', true)
+        .eq('approval_status', 'approved')
+        .order('employee_id', { ascending: true })
+        .then(({ data }) => {
+          setMembers((data || []).map((r) => mapUserRowToMember(r as Record<string, unknown>)));
+          setLoading(false);
+        });
+    };
+
+    loadTeam();
+    const channel = client
+      .channel('team-profiles-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, loadTeam)
+      .subscribe();
+
+    return () => {
+      client.removeChannel(channel);
+    };
   }, []);
 
   const departments = ['All', ...Array.from(new Set(members.map((m) => m.department)))];

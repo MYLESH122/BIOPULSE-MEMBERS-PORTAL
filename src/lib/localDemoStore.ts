@@ -17,10 +17,10 @@ import type {
 } from '../types/database';
 
 export const DEFAULT_CONTACT_INFO: ContactInfo = {
-  email: 'contact@biopulse.tech',
-  phone: '+1 (555) 019-2040',
+  email: 'biopulse23112026@gmail.com',
+  phone: '+91 8667051285',
   office_label: 'BioPulse Innovation Desk',
-  location: 'Biomedical & AI Research Hub',
+  location: 'Erode, Tamil Nadu',
 };
 
 const KEYS = {
@@ -349,6 +349,22 @@ export const demoStore = {
         }
         return m;
       });
+      if (!updatedMember) {
+        updatedMember = {
+          id: input.id,
+          member_code: input.member_code ?? nextDemoMemberCode(),
+          name: input.name,
+          designation: input.designation,
+          department: input.department,
+          bio: input.bio,
+          photo_url: input.photo_url,
+          join_request_id: null,
+          is_active: true,
+          created_at: now,
+          updated_at: now,
+        };
+        next.unshift(updatedMember);
+      }
       writeJson(KEYS.MEMBERS, next);
       if (input.email) this.upsertMemberContact(input.id, input.email, null);
       if (input.email && input.password) {

@@ -9,19 +9,11 @@ import {
   Lock,
 } from 'lucide-react';
 import {
-  createUserWithEmailAndPassword,
-  sendEmailVerification,
-  signOut as firebaseSignOut,
-} from 'firebase/auth';
-import { auth, db, isFirebaseConfigured } from '../lib/firebase-config';
-import {
-  addDoc,
-  collection,
-  doc,
-  serverTimestamp,
-  setDoc,
-  uploadFileToStorage,
-} from '../lib/firebaseService';
+  formatSupabaseError,
+  isSupabaseConfigured,
+  supabase,
+  uploadFileToBucket,
+} from '../lib/supabase';
 import { demoStore, fileToDataUrl } from '../lib/localDemoStore';
 import { DEPARTMENTS } from '../types/database';
 import {
@@ -35,6 +27,8 @@ export const JoinPage: React.FC = () => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [phone, setPhone] = useState('');
+  const [emergencyPhone, setEmergencyPhone] = useState('');
+  const [bloodGroup, setBloodGroup] = useState('O+');
   const [department, setDepartment] = useState<string>(DEPARTMENTS[0]);
   const [collegeName, setCollegeName] = useState('');
   const [yearOfStudy, setYearOfStudy] = useState('1st Year');
@@ -95,7 +89,7 @@ export const JoinPage: React.FC = () => {
 
     setSubmitting(true);
     try {
-      if (!isFirebaseConfigured || !auth || !db) {
+      if (!isSupabaseConfigured || !supabase) {
         const photoDataUrl = await fileToDataUrl(photoFile);
         demoStore.addRequest({
           name: name.trim(),
@@ -109,59 +103,29 @@ export const JoinPage: React.FC = () => {
           password,
         });
       } else {
-        // 1. Create Firebase Auth account & send email verification
-        const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-        await sendEmailVerification(cred.user).catch(() => {});
-
-        // 2. Upload portrait photo to Firebase Storage
+        // 1. Upload portrait photo to Supabase Storage
         const ext = photoFile.name.split('.').pop()?.toLowerCase() || 'jpg';
-        const storagePath = `profile-photos/${cred.user.uid}-${Date.now()}.${ext}`;
-        const photoUrl = await uploadFileToStorage(storagePath, photoFile);
+        const storagePath = `${Date.now()}-${crypto.randomUUID()}.${ext}`;
+        const photoUrl = await uploadFileToBucket('profile-photos', storagePath, photoFile);
 
-        // 3. Create pending user profile & join request in Firestore
-        await setDoc(doc(db, 'users', cred.user.uid), {
-          uid: cred.user.uid,
-          full_name: name.trim(),
-          email: email.trim(),
-          phone: phone.trim(),
-          department,
-          college_name: collegeName.trim(),
-          year_of_study: yearOfStudy,
-          qualification: qualification.trim(),
-          skills: skills.trim(),
-          interests: interests.trim(),
-          bio: introduction.trim(),
-          photo_url: photoUrl,
-          role: 'Member',
-          status: 'pending',
-          is_active: false,
-          created_at: serverTimestamp(),
-          updated_at: serverTimestamp(),
+        // 2. Atomically create pending auth account + profile + join request via RPC
+        const { error: rpcErr } = await supabase.rpc('submit_join_request_rpc', {
+          p_full_name: name.trim(),
+          p_email: email.trim(),
+          p_password: password,
+          p_phone: phone.trim(),
+          p_emergency_phone: emergencyPhone.trim() || phone.trim(),
+          p_blood_group: bloodGroup.trim() || 'O+',
+          p_category: department,
+          p_college_name: collegeName.trim() || null,
+          p_year_of_study: yearOfStudy || null,
+          p_qualification: qualification.trim() || null,
+          p_skills: skills.trim() || null,
+          p_interests: interests.trim() || null,
+          p_introduction: introduction.trim(),
+          p_photo_url: photoUrl,
         });
-
-        await addDoc(collection(db, 'join_requests'), {
-          user_id: cred.user.uid,
-          full_name: name.trim(),
-          email: email.trim(),
-          phone: phone.trim(),
-          department,
-          college_name: collegeName.trim(),
-          year_of_study: yearOfStudy,
-          qualification: qualification.trim(),
-          skills: skills.trim(),
-          interests: interests.trim(),
-          introduction: introduction.trim(),
-          photo_url: photoUrl,
-          photo_path: storagePath,
-          status: 'pending',
-          designation: null,
-          reviewed_by: null,
-          reviewed_at: null,
-          created_at: serverTimestamp(),
-        });
-
-        // Sign out immediately so pending applicant cannot access protected routes
-        await firebaseSignOut(auth);
+        if (rpcErr) throw rpcErr;
       }
 
       markSubmissionTimestamp('join_request');
@@ -180,7 +144,7 @@ export const JoinPage: React.FC = () => {
       setChallengeInput('');
       setChallenge(generateMathChallenge());
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to submit application.');
+      setError(formatSupabaseError(err, 'Unable to submit application.'));
     } finally {
       setSubmitting(false);
     }
@@ -212,7 +176,7 @@ export const JoinPage: React.FC = () => {
               </h2>
               <p className="mx-auto mt-3 max-w-md text-sm leading-relaxed text-slate-600">
                 Your join request is now <strong>pending admin review</strong> (and a verification
-                email has been sent if Firebase Auth is active). Once approved, you can sign in
+                email has been sent if Supabase Auth is active). Once approved, you can sign in
                 and access your <span className="font-mono font-bold">BP-YYYY-XXXX</span> ID card.
               </p>
               <button
@@ -277,6 +241,33 @@ export const JoinPage: React.FC = () => {
                   placeholder="Create a password (min 6 characters)"
                   className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-[#164a75] focus:outline-none"
                 />
+              </div>
+
+              <div className="grid gap-5 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">Emergency Phone</label>
+                  <input
+                    type="tel"
+                    value={emergencyPhone}
+                    onChange={(e) => setEmergencyPhone(e.target.value)}
+                    placeholder="+91 ..."
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-[#164a75] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">Blood Group *</label>
+                  <select
+                    value={bloodGroup}
+                    onChange={(e) => setBloodGroup(e.target.value)}
+                    className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm focus:border-[#164a75] focus:outline-none"
+                  >
+                    {['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-'].map((bg) => (
+                      <option key={bg} value={bg}>
+                        {bg}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               <div className="grid gap-5 sm:grid-cols-2">
@@ -398,7 +389,7 @@ export const JoinPage: React.FC = () => {
                     />
                     <p className="mt-2 flex items-center gap-1.5 text-[11px] text-slate-500">
                       <Lock className="h-3.5 w-3.5 text-[#48a583]" />
-                      Stored securely in Firebase Storage—only BioPulse admins can review your
+                      Stored securely in Supabase Storage—only BioPulse admins can review your
                       private contact details.
                     </p>
                   </div>

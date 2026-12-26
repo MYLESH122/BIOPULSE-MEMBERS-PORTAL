@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Image as ImageIcon, X } from 'lucide-react';
-import { db, isFirebaseConfigured } from '../lib/firebase-config';
-import { collection, getDocs, orderBy, query, toIsoString } from '../lib/firebaseService';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { demoStore } from '../lib/localDemoStore';
 import type { GalleryPhoto } from '../types/database';
 
@@ -12,24 +11,33 @@ export const GalleryPage: React.FC = () => {
   const [lightbox, setLightbox] = useState<GalleryPhoto | null>(null);
 
   useEffect(() => {
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       setPhotos(demoStore.getGallery());
       setLoading(false);
       return;
     }
 
-    getDocs(query(collection(db, 'gallery_photos'), orderBy('created_at', 'desc')))
-      .then((snap) => {
-        setPhotos(
-          snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<GalleryPhoto, 'id'>),
-            created_at: toIsoString(d.data().created_at),
-          }))
-        );
-        setLoading(false);
-      })
-      .catch(() => setLoading(false));
+    const client = supabase;
+    const loadGallery = () => {
+      client
+        .from('gallery_photos')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .then(({ data }) => {
+          setPhotos((data || []) as GalleryPhoto[]);
+          setLoading(false);
+        });
+    };
+
+    loadGallery();
+    const channel = client
+      .channel('public-gallery-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'gallery_photos' }, loadGallery)
+      .subscribe();
+
+    return () => {
+      client.removeChannel(channel);
+    };
   }, []);
 
   const categories = ['All', ...Array.from(new Set(photos.map((p) => p.category)))];

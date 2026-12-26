@@ -9,6 +9,7 @@ const NAV_LINKS = [
   { to: '/projects', label: 'Projects' },
   { to: '/team', label: 'Team' },
   { to: '/gallery', label: 'Gallery' },
+  { to: '/customer', label: 'Customer Portal' },
   { to: '/contact', label: 'Contact' },
 ];
 

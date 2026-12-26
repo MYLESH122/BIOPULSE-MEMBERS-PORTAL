@@ -1,19 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Pencil, Trash2, X, Loader2 } from 'lucide-react';
-import { db, isFirebaseConfigured } from '../../lib/firebase-config';
 import {
-  addDoc,
-  collection,
-  deleteDoc,
-  doc,
-  getDocs,
-  orderBy,
-  query,
-  serverTimestamp,
-  toIsoString,
-  updateDoc,
-  uploadFileToStorage,
-} from '../../lib/firebaseService';
+  formatSupabaseError,
+  isSupabaseConfigured,
+  supabase,
+  uploadFileToBucket,
+} from '../../lib/supabase';
 import { demoStore, fileToDataUrl } from '../../lib/localDemoStore';
 import type { Project } from '../../types/database';
 
@@ -36,7 +28,7 @@ export const ProjectsTab: React.FC = () => {
   const [saving, setSaving] = useState(false);
 
   const loadProjects = async () => {
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       setProjects(demoStore.getProjects());
       setLoading(false);
       return;
@@ -44,19 +36,14 @@ export const ProjectsTab: React.FC = () => {
 
     setLoading(true);
     try {
-      const snap = await getDocs(
-        query(collection(db, 'projects'), orderBy('created_at', 'asc'))
-      );
-      setProjects(
-        snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<Project, 'id'>),
-          created_at: toIsoString(d.data().created_at),
-          updated_at: toIsoString(d.data().updated_at),
-        }))
-      );
+      const { data, error: pErr } = await supabase
+        .from('projects')
+        .select('*')
+        .order('created_at', { ascending: true });
+      if (pErr) throw pErr;
+      setProjects((data || []) as Project[]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load projects.');
+      setError(formatSupabaseError(err, 'Failed to load projects.'));
     } finally {
       setLoading(false);
     }
@@ -64,6 +51,15 @@ export const ProjectsTab: React.FC = () => {
 
   useEffect(() => {
     loadProjects();
+    if (!isSupabaseConfigured || !supabase) return;
+    const client = supabase;
+    const channel = client
+      .channel('admin-projects-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'projects' }, loadProjects)
+      .subscribe();
+    return () => {
+      client.removeChannel(channel);
+    };
   }, []);
 
   const openCreate = () => {
@@ -108,7 +104,7 @@ export const ProjectsTab: React.FC = () => {
           .replace(/[^a-z0-9]+/g, '-')
           .replace(/(^-|-$)/g, '');
 
-      if (!isFirebaseConfigured || !db) {
+      if (!isSupabaseConfigured || !supabase) {
         let imageUrl = editing?.image_url ?? null;
         if (imageFile) {
           imageUrl = await fileToDataUrl(imageFile);
@@ -136,8 +132,8 @@ export const ProjectsTab: React.FC = () => {
       let imageUrl = editing?.image_url ?? null;
       if (imageFile) {
         const ext = imageFile.name.split('.').pop() || 'jpg';
-        const path = `project-images/${Date.now()}-${crypto.randomUUID()}.${ext}`;
-        imageUrl = await uploadFileToStorage(path, imageFile);
+        const path = `${Date.now()}-${crypto.randomUUID()}.${ext}`;
+        imageUrl = await uploadFileToBucket('project-images', path, imageFile);
       }
 
       const payload = {
@@ -145,6 +141,7 @@ export const ProjectsTab: React.FC = () => {
         slug: computedSlug,
         tagline: tagline.trim() || null,
         category: category.trim(),
+        summary: tagline.trim() || '',
         status: status.trim(),
         description: description.trim(),
         highlights: highlightsText
@@ -153,22 +150,24 @@ export const ProjectsTab: React.FC = () => {
           .filter(Boolean),
         is_featured: isFeatured,
         image_url: imageUrl,
-        updated_at: serverTimestamp(),
+        updated_at: new Date().toISOString(),
       };
 
       if (editing) {
-        await updateDoc(doc(db, 'projects', editing.id), payload);
+        const { error: updErr } = await supabase
+          .from('projects')
+          .update(payload)
+          .eq('id', editing.id);
+        if (updErr) throw updErr;
       } else {
-        await addDoc(collection(db, 'projects'), {
-          ...payload,
-          created_at: serverTimestamp(),
-        });
+        const { error: insErr } = await supabase.from('projects').insert([payload]);
+        if (insErr) throw insErr;
       }
 
       setModalOpen(false);
       await loadProjects();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save project.');
+      setError(formatSupabaseError(err, 'Failed to save project.'));
     } finally {
       setSaving(false);
     }
@@ -176,16 +175,17 @@ export const ProjectsTab: React.FC = () => {
 
   const handleDelete = async (p: Project) => {
     if (!window.confirm(`Delete project "${p.title}"?`)) return;
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       demoStore.deleteProject(p.id);
       await loadProjects();
       return;
     }
     try {
-      await deleteDoc(doc(db, 'projects', p.id));
+      const { error: delErr } = await supabase.from('projects').delete().eq('id', p.id);
+      if (delErr) throw delErr;
       await loadProjects();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete project.');
+      setError(formatSupabaseError(err, 'Failed to delete project.'));
     }
   };
 

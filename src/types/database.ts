@@ -1,4 +1,14 @@
-export type AdminRole = 'Founder' | 'Co-Founder' | 'CEO';
+export type AdminRole =
+  | 'chairman'
+  | 'vice_chairman'
+  | 'ceo'
+  | 'Founder'
+  | 'Co-Founder'
+  | 'CEO'
+  | 'Founder and Chairman'
+  | 'Founder and Vice Chairman'
+  | 'Founder & Chairman'
+  | 'Founder & Vice-Chairman';
 
 export interface AdminUser {
   id: string;
@@ -14,6 +24,8 @@ export interface JoinRequest {
   name: string;
   email: string;
   phone: string;
+  emergency_phone?: string;
+  blood_group?: string;
   department: string;
   college_name?: string;
   year_of_study?: string;
@@ -42,6 +54,11 @@ export interface Member {
   interests?: string | null;
   photo_url: string | null;
   bio: string | null;
+  blood_group?: string | null;
+  joining_date?: string | null;
+  phone?: string | null;
+  emergency_phone?: string | null;
+  portfolio_url?: string | null;
   join_request_id: string | null;
   is_active: boolean;
   created_at: string;
@@ -150,6 +167,7 @@ export interface ActivityLogItem {
 }
 
 export const DEPARTMENTS = [
+  'Artificial Intelligence and Data Science',
   'Artificial Intelligence & ML',
   'Biomedical Engineering',
   'Software & Cloud Systems',
@@ -158,3 +176,47 @@ export const DEPARTMENTS = [
   'Research & Clinical Ops',
   'Operations & Strategy',
 ] as const;
+
+export type CustomerRequestStatus =
+  | 'submitted'
+  | 'in_review'
+  | 'in_progress'
+  | 'completed'
+  | 'closed';
+
+export interface CustomerProfile {
+  uid: string;
+  email: string;
+  fullName: string;
+  organization: string;
+  phone: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomerRequest {
+  id: string;
+  customerUid: string;
+  customerEmail: string;
+  customerName: string;
+  organization: string;
+  serviceCategory: string;
+  projectTitle: string;
+  notes: string;
+  attachmentUrl: string | null;
+  attachmentName: string | null;
+  status: CustomerRequestStatus;
+  adminNotes: string | null;
+  deliverableUrl: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomerRequestMessage {
+  id: string;
+  senderUid: string;
+  senderName: string;
+  senderRole: 'customer' | 'admin';
+  text: string;
+  createdAt: string;
+}

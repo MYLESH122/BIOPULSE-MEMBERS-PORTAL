@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import { Navigate } from 'react-router-dom';
-import { onSnapshot } from 'firebase/firestore';
 import {
   UserCheck,
   Users,
@@ -19,8 +18,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { db, isFirebaseConfigured } from '../lib/firebase-config';
-import { collection, limit, orderBy, query, toIsoString } from '../lib/firebaseService';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { demoStore } from '../lib/localDemoStore';
 import { downloadFullSiteHtml } from '../lib/exportHtml';
 import { JoinRequestsTab } from '../components/admin/JoinRequestsTab';
@@ -30,6 +28,7 @@ import { GalleryTab } from '../components/admin/GalleryTab';
 import { PostsTab } from '../components/admin/PostsTab';
 import { DocumentsTab } from '../components/admin/DocumentsTab';
 import { ContactTab } from '../components/admin/ContactTab';
+import { CustomerRequestsTab } from '../components/admin/CustomerRequestsTab';
 import { NotificationsAndLogsTab } from '../components/admin/NotificationsAndLogsTab';
 import { IdCardPreview } from '../components/IdCardPreview';
 import { MembersChat } from '../components/chat/MembersChat';
@@ -38,6 +37,7 @@ import type { NotificationItem, Project } from '../types/database';
 
 type TabKey =
   | 'requests'
+  | 'customer_requests'
   | 'members'
   | 'chat'
   | 'projects'
@@ -49,6 +49,7 @@ type TabKey =
 
 const TABS: { key: TabKey; label: string; icon: React.ReactNode }[] = [
   { key: 'requests', label: 'Join Requests', icon: <UserCheck className="h-4 w-4" /> },
+  { key: 'customer_requests', label: 'Customer Requests', icon: <ShieldCheck className="h-4 w-4" /> },
   { key: 'members', label: 'Members & IDs', icon: <Users className="h-4 w-4" /> },
   { key: 'chat', label: 'Live Chat', icon: <MessageCircle className="h-4 w-4" /> },
   { key: 'projects', label: 'Projects', icon: <FolderKanban className="h-4 w-4" /> },
@@ -80,11 +81,11 @@ export const AdminDashboardPage: React.FC = () => {
   const [memberNotifications, setMemberNotifications] = useState<NotificationItem[]>([]);
   const [memberProjects, setMemberProjects] = useState<Project[]>([]);
 
-  // Live Real-time Analytics via Firestore onSnapshot (or local store)
+  // Live Real-time Analytics via Supabase (or local store)
   useEffect(() => {
     if (!adminProfile) return;
 
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       const members = demoStore.getMembers();
       const reqs = demoStore.getRequests();
       const projs = demoStore.getProjects();
@@ -101,90 +102,73 @@ export const AdminDashboardPage: React.FC = () => {
       return;
     }
 
-    const unsubs: Array<() => void> = [];
+    const client = supabase;
+    const loadStats = async () => {
+      const [uRes, rRes, pRes, dRes] = await Promise.all([
+        client.from('profiles').select('approval_status, is_active'),
+        client.from('join_requests').select('status'),
+        client.from('projects').select('status'),
+        client.from('documents').select('id', { count: 'exact', head: true }),
+      ]);
+      const users = uRes.data || [];
+      const reqs = rRes.data || [];
+      const projs = pRes.data || [];
+      setStats({
+        totalMembers: users.length,
+        approvedMembers: users.filter(
+          (u) => u.approval_status === 'approved' && u.is_active !== false
+        ).length,
+        pendingApps: reqs.filter((r) => r.status === 'pending').length,
+        rejectedApps: reqs.filter((r) => r.status === 'rejected').length,
+        totalProjects: projs.length,
+        activeProjects: projs.filter((p) => String(p.status || '').toLowerCase() === 'active').length,
+        completedProjects: projs.filter((p) => String(p.status || '').toLowerCase() === 'completed').length,
+        totalDocs: dRes.count || 0,
+      });
+    };
 
-    unsubs.push(
-      onSnapshot(collection(db, 'users'), (snap) => {
-        const docs = snap.docs.map((d) => d.data());
-        setStats((prev) => ({
-          ...prev,
-          totalMembers: docs.length,
-          approvedMembers: docs.filter((d) => d.status === 'approved' && d.is_active !== false).length,
-        }));
-      })
-    );
+    loadStats();
+    const channel = client
+      .channel('admin-stats-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, loadStats)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'join_requests' }, loadStats)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'projects' }, loadStats)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'documents' }, loadStats)
+      .subscribe();
 
-    unsubs.push(
-      onSnapshot(collection(db, 'join_requests'), (snap) => {
-        const docs = snap.docs.map((d) => d.data());
-        setStats((prev) => ({
-          ...prev,
-          pendingApps: docs.filter((d) => d.status === 'pending').length,
-          rejectedApps: docs.filter((d) => d.status === 'rejected').length,
-        }));
-      })
-    );
-
-    unsubs.push(
-      onSnapshot(collection(db, 'projects'), (snap) => {
-        const docs = snap.docs.map((d) => d.data());
-        setStats((prev) => ({
-          ...prev,
-          totalProjects: docs.length,
-          activeProjects: docs.filter((d) => String(d.status || '').toLowerCase() === 'active').length,
-          completedProjects: docs.filter((d) => String(d.status || '').toLowerCase() === 'completed').length,
-        }));
-      })
-    );
-
-    unsubs.push(
-      onSnapshot(collection(db, 'documents'), (snap) => {
-        setStats((prev) => ({
-          ...prev,
-          totalDocs: snap.size,
-        }));
-      })
-    );
-
-    return () => unsubs.forEach((u) => u());
+    return () => {
+      client.removeChannel(channel);
+    };
   }, [adminProfile, activeTab]);
 
   useEffect(() => {
     if (!memberProfile || adminProfile) return;
 
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       setMemberNotifications(demoStore.getNotifications());
       setMemberProjects(demoStore.getProjects());
       return;
     }
 
-    const unsubN = onSnapshot(
-      query(collection(db, 'notifications'), orderBy('created_at', 'desc'), limit(10)),
-      (snap) => {
-        setMemberNotifications(
-          snap.docs.map((d) => ({
-            id: d.id,
-            ...(d.data() as Omit<NotificationItem, 'id'>),
-            created_at: toIsoString(d.data().created_at),
-          }))
-        );
-      }
-    );
+    const client = supabase;
+    const loadMemberData = async () => {
+      const [nRes, pRes] = await Promise.all([
+        client.from('notifications').select('*').order('created_at', { ascending: false }).limit(10),
+        client.from('projects').select('*').order('created_at', { ascending: false }),
+      ]);
+      if (nRes.data) setMemberNotifications(nRes.data as NotificationItem[]);
+      if (pRes.data) setMemberProjects(pRes.data as Project[]);
+    };
 
-    const unsubP = onSnapshot(collection(db, 'projects'), (snap) => {
-      setMemberProjects(
-        snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<Project, 'id'>),
-          created_at: toIsoString(d.data().created_at),
-          updated_at: toIsoString(d.data().updated_at),
-        }))
-      );
-    });
+    loadMemberData();
+    const channel = client
+      .channel('member-dashboard-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'notifications' }, loadMemberData)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'projects' }, loadMemberData)
+      .subscribe();
 
     return () => {
-      unsubN();
-      unsubP();
+      client.removeChannel(channel);
     };
   }, [memberProfile, adminProfile]);
 
@@ -456,9 +440,14 @@ export const AdminDashboardPage: React.FC = () => {
                 <ShieldCheck className="h-3.5 w-3.5 text-[#48a583]" />
                 {adminProfile.role} • Full Equal Permissions
               </div>
-              {isDemoMode && (
+              {isDemoMode ? (
                 <span className="rounded-full bg-[#d9786c]/15 px-3 py-1 text-xs font-bold text-[#d9786c]">
-                  Local Preview Mode (Add Firebase .env for Cloud Sync)
+                  Local Preview Mode (Add Supabase .env for Cloud Sync)
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 border border-emerald-200 px-3 py-1 text-xs font-bold text-emerald-700">
+                  <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
+                  Live Cloud Sync (Supabase)
                 </span>
               )}
             </div>
@@ -563,6 +552,7 @@ export const AdminDashboardPage: React.FC = () => {
         {/* Active Panel */}
         <div className="rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
           {activeTab === 'requests' && <JoinRequestsTab />}
+          {activeTab === 'customer_requests' && <CustomerRequestsTab />}
           {activeTab === 'members' && <MembersTab />}
           {activeTab === 'chat' && <MembersChat />}
           {activeTab === 'projects' && <ProjectsTab />}

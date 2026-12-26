@@ -2,8 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Activity, Mail, MapPin, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { db, isFirebaseConfigured } from '../lib/firebase-config';
-import { doc, getDoc } from '../lib/firebaseService';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { DEFAULT_CONTACT_INFO, demoStore } from '../lib/localDemoStore';
 import { BIOPULSE_LOGO } from '../lib/logo';
 import type { ContactInfo } from '../types/database';
@@ -13,17 +12,33 @@ export const Footer: React.FC = () => {
   const [contactInfo, setContactInfo] = useState<ContactInfo>(DEFAULT_CONTACT_INFO);
 
   useEffect(() => {
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       setContactInfo(demoStore.getContactInfo());
       return;
     }
-    getDoc(doc(db, 'company_settings', 'contact_info'))
-      .then((snap) => {
-        if (snap.exists()) {
-          setContactInfo({ ...DEFAULT_CONTACT_INFO, ...(snap.data() as Partial<ContactInfo>) });
-        }
-      })
-      .catch(() => {});
+    const client = supabase;
+    const loadContact = () => {
+      client
+        .from('company_settings')
+        .select('*')
+        .eq('id', 'contact_info')
+        .maybeSingle()
+        .then(({ data }) => {
+          if (data) {
+            setContactInfo({ ...DEFAULT_CONTACT_INFO, ...(data as Partial<ContactInfo>) });
+          }
+        });
+    };
+
+    loadContact();
+    const channel = client
+      .channel('footer-settings-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'company_settings' }, loadContact)
+      .subscribe();
+
+    return () => {
+      client.removeChannel(channel);
+    };
   }, []);
   return (
     <footer className="border-t border-slate-200 bg-slate-50">
@@ -104,6 +119,20 @@ export const Footer: React.FC = () => {
               <li className="flex items-center gap-1.5 text-slate-500">
                 <MapPin className="h-3.5 w-3.5" />
                 {contactInfo.location}
+              </li>
+              <li className="text-xs text-slate-500">
+                Mobile: <span className="font-semibold text-slate-700">{contactInfo.phone}</span>
+              </li>
+              <li className="text-xs text-slate-500">
+                Instagram:{' '}
+                <a
+                  href="https://instagram.com/bio__pulse"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-semibold text-[#164a75] hover:underline"
+                >
+                  @bio__pulse
+                </a>
               </li>
             </ul>
           </div>

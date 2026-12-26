@@ -57,10 +57,10 @@ export async function downloadMemberIdHtml(opts: ExportIdHtmlOptions): Promise<v
     tagline = 'Pulse of Innovation • Future of Technology',
     termsText = 'This card is the property of BioPulse and is valid only for the authorized member listed on the front. Non-transferable.',
     signatoryTitle = 'Authorized Signatory',
-    signatorySubtitle = 'Founder / Co-Founder / CEO',
-    address = 'Biomedical & AI Research Hub',
-    phone = '+1 (555) 019-2040',
-    email = 'contact@biopulse.tech',
+    signatorySubtitle = 'Founder and Chairman / Founder and Vice Chairman / CEO',
+    address = 'Erode, Tamil Nadu',
+    phone = '+91 8667051285',
+    email = 'biopulse23112026@gmail.com',
     issuedDate = new Date(member.created_at || Date.now()).toLocaleDateString('en-US', {
       year: 'numeric',
       month: 'short',
@@ -701,8 +701,8 @@ export async function downloadPortalBackupHtml(params: {
     <div class="grid">${projectsHtml}</div>
   </main>
   <footer>
-    BioPulse • ${escapeHtml(params.contactEmail || 'contact@biopulse.tech')} • ${escapeHtml(
-    params.contactLocation || 'Biomedical & AI Research Hub'
+    BioPulse • ${escapeHtml(params.contactEmail || 'biopulse23112026@gmail.com')} • ${escapeHtml(
+    params.contactLocation || 'Erode, Tamil Nadu'
   )}
   </footer>
 </body>

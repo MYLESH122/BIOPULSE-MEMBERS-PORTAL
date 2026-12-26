@@ -1,20 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Pencil, Trash2, Download, X, Loader2, FileText } from 'lucide-react';
-import { db, isFirebaseConfigured } from '../../lib/firebase-config';
 import {
-  addDoc,
-  collection,
-  deleteDoc,
-  doc,
-  getDocs,
-  getStorageDownloadUrl,
-  orderBy,
-  query,
-  serverTimestamp,
-  toIsoString,
-  updateDoc,
-  uploadFileToStorage,
-} from '../../lib/firebaseService';
+  formatSupabaseError,
+  getStorageSignedOrPublicUrl,
+  isSupabaseConfigured,
+  supabase,
+  uploadFileToBucket,
+} from '../../lib/supabase';
 import { demoStore, fileToDataUrl } from '../../lib/localDemoStore';
 import { useAuth } from '../../context/AuthContext';
 import type { DocumentItem } from '../../types/database';
@@ -35,7 +27,7 @@ export const DocumentsTab: React.FC = () => {
   const [saving, setSaving] = useState(false);
 
   const loadDocs = async () => {
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       setDocs(demoStore.getDocuments());
       setLoading(false);
       return;
@@ -43,18 +35,14 @@ export const DocumentsTab: React.FC = () => {
 
     setLoading(true);
     try {
-      const snap = await getDocs(
-        query(collection(db, 'documents'), orderBy('created_at', 'desc'))
-      );
-      setDocs(
-        snap.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<DocumentItem, 'id'>),
-          created_at: toIsoString(d.data().created_at),
-        }))
-      );
+      const { data, error: dErr } = await supabase
+        .from('documents')
+        .select('*')
+        .order('created_at', { ascending: false });
+      if (dErr) throw dErr;
+      setDocs((data || []) as DocumentItem[]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load documents.');
+      setError(formatSupabaseError(err, 'Failed to load documents.'));
     } finally {
       setLoading(false);
     }
@@ -62,6 +50,15 @@ export const DocumentsTab: React.FC = () => {
 
   useEffect(() => {
     loadDocs();
+    if (!isSupabaseConfigured || !supabase) return;
+    const client = supabase;
+    const channel = client
+      .channel('admin-documents-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'documents' }, loadDocs)
+      .subscribe();
+    return () => {
+      client.removeChannel(channel);
+    };
   }, []);
 
   const openCreate = () => {
@@ -94,7 +91,7 @@ export const DocumentsTab: React.FC = () => {
     setSaving(true);
     setError(null);
     try {
-      if (!isFirebaseConfigured || !db) {
+      if (!isSupabaseConfigured || !supabase) {
         let fileUrl = editing?.file_url ?? '';
         let fileName = editing?.file_name ?? '';
         if (file) {
@@ -121,8 +118,8 @@ export const DocumentsTab: React.FC = () => {
 
       if (file) {
         const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-        const path = `project-documents/${Date.now()}-${cleanName}`;
-        fileUrl = await uploadFileToStorage(path, file);
+        const path = `${Date.now()}-${cleanName}`;
+        fileUrl = await uploadFileToBucket('project-documents', path, file);
         fileName = file.name;
       }
 
@@ -130,32 +127,34 @@ export const DocumentsTab: React.FC = () => {
         title: title.trim(),
         category: category.trim(),
         description: description.trim() || null,
-        is_public: isPublic,
         file_url: fileUrl,
         file_name: fileName,
+        is_public: isPublic,
         uploaded_by: adminProfile?.id ?? null,
       };
 
       if (editing) {
-        await updateDoc(doc(db, 'documents', editing.id), payload);
+        const { error: updErr } = await supabase
+          .from('documents')
+          .update(payload)
+          .eq('id', editing.id);
+        if (updErr) throw updErr;
       } else {
-        await addDoc(collection(db, 'documents'), {
-          ...payload,
-          created_at: serverTimestamp(),
-        });
+        const { error: insErr } = await supabase.from('documents').insert([payload]);
+        if (insErr) throw insErr;
       }
 
       setModalOpen(false);
       await loadDocs();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save document.');
+      setError(formatSupabaseError(err, 'Failed to save document.'));
     } finally {
       setSaving(false);
     }
   };
 
   const handleDownload = async (d: DocumentItem) => {
-    if (!isFirebaseConfigured) {
+    if (!isSupabaseConfigured) {
       const a = document.createElement('a');
       a.href = d.file_url;
       a.download = d.file_name;
@@ -163,25 +162,26 @@ export const DocumentsTab: React.FC = () => {
       return;
     }
     try {
-      const url = await getStorageDownloadUrl(d.file_url);
+      const url = await getStorageSignedOrPublicUrl('project-documents', d.file_url);
       window.open(url, '_blank', 'noopener,noreferrer');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not download file.');
+      setError(formatSupabaseError(err, 'Could not download file.'));
     }
   };
 
   const handleDelete = async (d: DocumentItem) => {
     if (!window.confirm(`Delete document "${d.title}"?`)) return;
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       demoStore.deleteDocument(d.id);
       await loadDocs();
       return;
     }
     try {
-      await deleteDoc(doc(db, 'documents', d.id));
+      const { error: delErr } = await supabase.from('documents').delete().eq('id', d.id);
+      if (delErr) throw delErr;
       await loadDocs();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete document.');
+      setError(formatSupabaseError(err, 'Failed to delete document.'));
     }
   };
 

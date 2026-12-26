@@ -1,16 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Bell, Send, Activity, Loader2, CheckCircle2 } from 'lucide-react';
-import { db, isFirebaseConfigured } from '../../lib/firebase-config';
-import {
-  addDoc,
-  collection,
-  getDocs,
-  limit,
-  orderBy,
-  query,
-  serverTimestamp,
-  toIsoString,
-} from '../../lib/firebaseService';
+import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import { demoStore } from '../../lib/localDemoStore';
 import { useAuth } from '../../context/AuthContext';
 import type { ActivityLogItem, NotificationItem } from '../../types/database';
@@ -26,35 +16,41 @@ export const NotificationsAndLogsTab: React.FC = () => {
   const [sent, setSent] = useState(false);
 
   const loadAll = async () => {
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       setNotifications(demoStore.getNotifications());
       setLogs(demoStore.getActivityLogs());
       return;
     }
 
-    const [nSnap, lSnap] = await Promise.all([
-      getDocs(query(collection(db, 'notifications'), orderBy('created_at', 'desc'), limit(30))),
-      getDocs(query(collection(db, 'activity_logs'), orderBy('created_at', 'desc'), limit(50))),
+    const [nRes, lRes] = await Promise.all([
+      supabase
+        .from('notifications')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(30),
+      supabase
+        .from('activity_logs')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(50),
     ]);
 
-    setNotifications(
-      nSnap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<NotificationItem, 'id'>),
-        created_at: toIsoString(d.data().created_at),
-      }))
-    );
-    setLogs(
-      lSnap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<ActivityLogItem, 'id'>),
-        created_at: toIsoString(d.data().created_at),
-      }))
-    );
+    if (nRes.data) setNotifications(nRes.data as NotificationItem[]);
+    if (lRes.data) setLogs(lRes.data as ActivityLogItem[]);
   };
 
   useEffect(() => {
     loadAll();
+    if (!isSupabaseConfigured || !supabase) return;
+    const client = supabase;
+    const channel = client
+      .channel('admin-notif-logs-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'notifications' }, loadAll)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'activity_logs' }, loadAll)
+      .subscribe();
+    return () => {
+      client.removeChannel(channel);
+    };
   }, []);
 
   const handleBroadcast = async (e: React.FormEvent) => {
@@ -63,7 +59,7 @@ export const NotificationsAndLogsTab: React.FC = () => {
     setSending(true);
     setSent(false);
 
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       demoStore.addNotification({
         recipient_id: null,
         title: title.trim(),
@@ -80,25 +76,25 @@ export const NotificationsAndLogsTab: React.FC = () => {
       });
     } else {
       await Promise.all([
-        addDoc(collection(db, 'notifications'), {
-          recipient_id: null,
-          title: title.trim(),
-          message: message.trim(),
-          type,
-          is_read: false,
-          created_by: adminProfile?.id || null,
-          created_at: serverTimestamp(),
-        }),
-        addDoc(collection(db, 'activity_logs'), {
-          actor_id: adminProfile?.id || null,
-          actor_name: adminProfile?.full_name || 'Admin',
-          actor_role: adminProfile?.role || 'Admin',
-          action: 'SENT_NOTIFICATION',
-          target_type: 'notification',
-          target_id: null,
-          details: `Broadcast: ${title.trim()}`,
-          created_at: serverTimestamp(),
-        }),
+        supabase.from('notifications').insert([
+          {
+            recipient_id: null,
+            title: title.trim(),
+            message: message.trim(),
+            type,
+            is_read: false,
+          },
+        ]),
+        supabase.from('activity_logs').insert([
+          {
+            actor_name: adminProfile?.full_name || 'Admin',
+            actor_role: adminProfile?.role || 'Admin',
+            action: 'SENT_NOTIFICATION',
+            target_type: 'notification',
+            target_id: null,
+            details: `Broadcast: ${title.trim()}`,
+          },
+        ]),
       ]);
     }
 

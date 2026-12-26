@@ -9,20 +9,12 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { onSnapshot, writeBatch } from 'firebase/firestore';
-import { db, isFirebaseConfigured } from '../../lib/firebase-config';
 import {
-  addDoc,
-  collection,
-  getDocs,
-  limit,
-  mapUserDocToMember,
-  orderBy,
-  query,
-  serverTimestamp,
-  toIsoString,
-  where,
-} from '../../lib/firebaseService';
+  formatSupabaseError,
+  isSupabaseConfigured,
+  mapUserRowToMember,
+  supabase,
+} from '../../lib/supabase';
 import { demoStore } from '../../lib/localDemoStore';
 import { useAuth } from '../../context/AuthContext';
 import type { ChatMessage, Member } from '../../types/database';
@@ -41,19 +33,25 @@ function buildDmChannelId(idA: string, idB: string): string {
 
 function getRoleBadge(role: string): { label: string; className: string } {
   const r = role.toLowerCase();
-  if (r === 'founder' || r.includes('chairman') && !r.includes('co-')) {
+  if (
+    r === 'co-founder' ||
+    r.includes('vice-chairman') ||
+    r.includes('vice chairman') ||
+    r.includes('vice_chairman') ||
+    r.includes('cofounder')
+  ) {
     return {
-      label: 'Founder & Chairman',
-      className: 'border border-amber-300 bg-amber-100 text-amber-900',
-    };
-  }
-  if (r === 'co-founder' || r.includes('co-chairman') || r.includes('cofounder')) {
-    return {
-      label: 'Founder & Co-Chairman',
+      label: 'Founder and Vice Chairman',
       className: 'border border-emerald-300 bg-emerald-100 text-emerald-900',
     };
   }
-  if (r === 'ceo') {
+  if (r === 'founder' || (r.includes('chairman') && !r.includes('vice'))) {
+    return {
+      label: 'Founder and Chairman',
+      className: 'border border-amber-300 bg-amber-100 text-amber-900',
+    };
+  }
+  if (r === 'ceo' || r.includes('ceo')) {
     return {
       label: 'CEO',
       className: 'border border-blue-300 bg-blue-100 text-blue-900',
@@ -112,31 +110,43 @@ export const MembersChat: React.FC<{ compact?: boolean }> = ({ compact = false }
     return buildDmChannelId(currentUser.id, selectedContact.id);
   }, [selectedContact, currentUser]);
 
-  // Load verified members for DM list
+  // Load verified members for DM list in real time
   useEffect(() => {
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       setMembers(demoStore.getMembers().filter((m) => m.is_active));
       return;
     }
 
-    getDocs(
-      query(
-        collection(db, 'users'),
-        where('status', '==', 'approved'),
-        where('is_active', '==', true)
-      )
-    )
-      .then((snap) => {
-        setMembers(snap.docs.map((d) => mapUserDocToMember(d.id, d.data())));
-      })
-      .catch(() => {});
+    const client = supabase;
+    const loadMembers = async () => {
+      const { data, error: mErr } = await client
+        .from('profiles')
+        .select('*')
+        .eq('is_active', true)
+        .eq('approval_status', 'approved');
+      if (mErr) {
+        setError(formatSupabaseError(mErr, 'Failed to load verified members.'));
+        return;
+      }
+      setMembers((data || []).map((r) => mapUserRowToMember(r as Record<string, unknown>)));
+    };
+
+    loadMembers();
+    const channel = client
+      .channel('chat-members-realtime')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, loadMembers)
+      .subscribe();
+
+    return () => {
+      client.removeChannel(channel);
+    };
   }, []);
 
-  // Load messages + subscribe to Firestore Realtime onSnapshot updates
+  // Load messages + subscribe to Supabase Realtime updates
   useEffect(() => {
     if (!currentUser) return;
 
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       setMessages(demoStore.getChatMessages(activeChannelId));
 
       const onStorage = (e: StorageEvent) => {
@@ -148,37 +158,49 @@ export const MembersChat: React.FC<{ compact?: boolean }> = ({ compact = false }
       return () => window.removeEventListener('storage', onStorage);
     }
 
-    const q = query(
-      collection(db, 'chat_messages'),
-      where('channel_id', '==', activeChannelId),
-      orderBy('created_at', 'asc'),
-      limit(200)
-    );
-
-    const unsubscribe = onSnapshot(
-      q,
-      (snap) => {
-        setMessages(
-          snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              channel_id: String(data.channel_id || activeChannelId),
-              sender_id: String(data.sender_id || ''),
-              sender_name: String(data.sender_name || ''),
-              sender_role: String(data.sender_role || ''),
-              content: String(data.content || ''),
-              created_at: toIsoString(data.created_at),
-            };
-          })
-        );
-      },
-      (err) => {
-        setError(err.message);
+    const client = supabase;
+    const loadMessages = async () => {
+      const { data, error: cErr } = await client
+        .from('live_chat')
+        .select('*')
+        .eq('channel_id', activeChannelId)
+        .order('created_at', { ascending: true })
+        .limit(200);
+      if (cErr) {
+        setError(formatSupabaseError(cErr, 'Failed to load chat messages.'));
+        return;
       }
-    );
+      setMessages(
+        (data || []).map((d) => ({
+          id: String(d.id || ''),
+          channel_id: String(d.channel_id || activeChannelId),
+          sender_id: String(d.sender_id || ''),
+          sender_name: String(d.sender_name || ''),
+          sender_role: String(d.sender_role || ''),
+          content: String(d.message || ''),
+          created_at: String(d.created_at || new Date().toISOString()),
+        }))
+      );
+    };
 
-    return () => unsubscribe();
+    loadMessages();
+    const channel = client
+      .channel(`chat-room-${activeChannelId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'live_chat',
+          filter: `channel_id=eq.${activeChannelId}`,
+        },
+        loadMessages
+      )
+      .subscribe();
+
+    return () => {
+      client.removeChannel(channel);
+    };
   }, [activeChannelId, currentUser]);
 
   // Auto-scroll to newest message
@@ -199,13 +221,13 @@ export const MembersChat: React.FC<{ compact?: boolean }> = ({ compact = false }
       {
         id: 'demo-admin-founder',
         name: 'Sankaralingam MB',
-        role: 'Founder & Chairman',
+        role: 'Founder and Chairman',
         photoUrl: null,
       },
       {
         id: 'demo-admin-co-founder',
         name: 'Sharan M',
-        role: 'Founder & Co-Chairman',
+        role: 'Founder and Vice Chairman',
         photoUrl: null,
       },
       {
@@ -225,7 +247,7 @@ export const MembersChat: React.FC<{ compact?: boolean }> = ({ compact = false }
         photoUrl: m.photo_url,
       }));
 
-    const combined = isFirebaseConfigured
+    const combined = isSupabaseConfigured
       ? [group, ...memberContacts]
       : [group, ...leadershipContacts, ...memberContacts];
 
@@ -252,7 +274,7 @@ export const MembersChat: React.FC<{ compact?: boolean }> = ({ compact = false }
     setIsTyping(false);
     setError(null);
 
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       const created = demoStore.sendChatMessage({
         channel_id: activeChannelId,
         sender_id: currentUser.id,
@@ -266,16 +288,18 @@ export const MembersChat: React.FC<{ compact?: boolean }> = ({ compact = false }
 
     setSending(true);
     try {
-      await addDoc(collection(db, 'chat_messages'), {
-        channel_id: activeChannelId,
-        sender_id: currentUser.id,
-        sender_name: currentUser.name,
-        sender_role: currentUser.role,
-        content: body,
-        created_at: serverTimestamp(),
-      });
+      const { error: sendErr } = await supabase.from('live_chat').insert([
+        {
+          channel_id: activeChannelId,
+          sender_id: currentUser.id,
+          sender_name: currentUser.name,
+          sender_role: currentUser.role,
+          message: body,
+        },
+      ]);
+      if (sendErr) throw sendErr;
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to send message.');
+      setError(formatSupabaseError(err, 'Failed to send message.'));
       setText(body);
     } finally {
       setSending(false);
@@ -287,22 +311,21 @@ export const MembersChat: React.FC<{ compact?: boolean }> = ({ compact = false }
     if (!window.confirm(`Clear all messages in "${selectedContact.name}"?`)) return;
     setError(null);
 
-    if (!isFirebaseConfigured || !db) {
+    if (!isSupabaseConfigured || !supabase) {
       demoStore.clearChatMessages(activeChannelId);
       setMessages([]);
       return;
     }
 
     try {
-      const snap = await getDocs(
-        query(collection(db, 'chat_messages'), where('channel_id', '==', activeChannelId))
-      );
-      const batch = writeBatch(db);
-      snap.docs.forEach((d) => batch.delete(d.ref));
-      await batch.commit();
+      const { error: delErr } = await supabase
+        .from('live_chat')
+        .delete()
+        .eq('channel_id', activeChannelId);
+      if (delErr) throw delErr;
       setMessages([]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to clear chat.');
+      setError(formatSupabaseError(err, 'Failed to clear chat.'));
     }
   };
 
