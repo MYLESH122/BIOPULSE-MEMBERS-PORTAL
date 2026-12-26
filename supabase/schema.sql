@@ -427,7 +427,142 @@ insert into public.site_state (id, data)
 values ('main', '{"tagline":"Pulse of Innovation, Future of Technology","instagram":"@bio__pulse"}'::jsonb)
 on conflict (id) do nothing;
 
--- 12. Enable Supabase Realtime Replication
+-- 12. Admin RPCs for Creating Approved Members & Updating Member Passwords
+create or replace function public.create_approved_member_rpc(
+  p_full_name text,
+  p_email text,
+  p_password text default 'biopulse123',
+  p_designation text default 'Member',
+  p_department text default 'Artificial Intelligence and Data Science',
+  p_bio text default null,
+  p_photo_url text default null
+)
+returns public.profiles
+language plpgsql
+security definer
+as $$
+declare
+  v_email text := lower(btrim(p_email));
+  v_pass text := coalesce(nullif(btrim(p_password), ''), 'biopulse123');
+  v_uid uuid;
+  v_profile public.profiles%rowtype;
+begin
+  if not public.is_leadership() then
+    raise exception 'Permission denied: only Chairman, Vice-Chairman, or CEO can create members.' using errcode = '42501';
+  end if;
+
+  if v_email = '' or btrim(p_full_name) = '' then
+    raise exception 'Name and email are required.';
+  end if;
+
+  if length(v_pass) < 6 then
+    raise exception 'Password must be at least 6 characters.';
+  end if;
+
+  select id into v_uid from auth.users where lower(email) = v_email limit 1;
+
+  if v_uid is null then
+    v_uid := gen_random_uuid();
+    insert into auth.users (
+      instance_id, id, aud, role, email, encrypted_password,
+      email_confirmed_at, raw_app_meta_data, raw_user_meta_data,
+      created_at, updated_at, confirmation_token, recovery_token, email_change_token_new, email_change
+    ) values (
+      '00000000-0000-0000-0000-000000000000',
+      v_uid,
+      'authenticated',
+      'authenticated',
+      v_email,
+      extensions.crypt(v_pass, extensions.gen_salt('bf')),
+      now(),
+      '{"provider":"email","providers":["email"]}'::jsonb,
+      jsonb_build_object(
+        'full_name', btrim(p_full_name),
+        'role', 'member',
+        'designation', coalesce(nullif(btrim(p_designation), ''), 'Member'),
+        'department', coalesce(nullif(btrim(p_department), ''), 'Artificial Intelligence and Data Science'),
+        'photo_url', p_photo_url,
+        'bio', p_bio
+      ),
+      now(), now(), '', '', '', ''
+    );
+
+    insert into auth.identities (
+      id, user_id, identity_data, provider, provider_id, last_sign_in_at, created_at, updated_at
+    ) values (
+      gen_random_uuid(),
+      v_uid,
+      jsonb_build_object('sub', v_uid::text, 'email', v_email),
+      'email',
+      v_uid::text,
+      now(), now(), now()
+    );
+  end if;
+
+  insert into public.profiles (
+    id, email, full_name, role, designation, department, bio, photo_url,
+    approval_status, is_active, approved_by
+  ) values (
+    v_uid,
+    v_email,
+    btrim(p_full_name),
+    'member',
+    coalesce(nullif(btrim(p_designation), ''), 'Member'),
+    coalesce(nullif(btrim(p_department), ''), 'Artificial Intelligence and Data Science'),
+    p_bio,
+    p_photo_url,
+    'approved',
+    true,
+    auth.uid()
+  )
+  on conflict (id) do update set
+    full_name = excluded.full_name,
+    designation = excluded.designation,
+    department = excluded.department,
+    bio = coalesce(excluded.bio, public.profiles.bio),
+    photo_url = coalesce(excluded.photo_url, public.profiles.photo_url),
+    approval_status = 'approved',
+    is_active = true,
+    approved_by = auth.uid()
+  returning * into v_profile;
+
+  return v_profile;
+end;
+$$;
+
+create or replace function public.admin_update_member_password_rpc(
+  p_user_id uuid,
+  p_new_password text
+)
+returns void
+language plpgsql
+security definer
+as $$
+begin
+  if not public.is_leadership() then
+    raise exception 'Permission denied: only Chairman, Vice-Chairman, or CEO can reset member passwords.' using errcode = '42501';
+  end if;
+
+  if p_new_password is null or length(btrim(p_new_password)) < 6 then
+    raise exception 'Password must be at least 6 characters.';
+  end if;
+
+  update auth.users
+  set encrypted_password = extensions.crypt(btrim(p_new_password), extensions.gen_salt('bf')),
+      email_confirmed_at = coalesce(email_confirmed_at, now()),
+      updated_at = now()
+  where id = p_user_id;
+
+  if not found then
+    raise exception 'Auth account not found for this member.';
+  end if;
+end;
+$$;
+
+grant execute on function public.create_approved_member_rpc(text, text, text, text, text, text, text) to authenticated;
+grant execute on function public.admin_update_member_password_rpc(uuid, text) to authenticated;
+
+-- 13. Enable Supabase Realtime Replication
 do $$
 declare
   tbl text;

@@ -122,6 +122,7 @@ function getPvcRoleHeadline(designation: string): string {
 }
 
 const TEMPLATE_STORAGE_KEY = 'biopulse_id_card_template_v4';
+const SITE_STATE_TEMPLATE_ID = 'id_card_template';
 
 const QrCodeSvg: React.FC<{ value: string; size?: number }> = ({ value, size = 48 }) => {
   // Deterministic 21x21 QR-style verification matrix with 3 finder patterns
@@ -220,42 +221,60 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
   );
   const getExtrasKey = (id: string) => `biopulse_id_card_extras_${id}`;
 
-  const loadMemberExtras = (m: Member) => {
+  const loadMemberExtras = (m: Member, tmpl: CardTemplate) => {
     const defaultDate = new Date(m.created_at || Date.now()).toLocaleDateString('en-GB');
+    if (isSupabaseConfigured) {
+      return {
+        issuedDate: m.joining_date || defaultDate,
+        bloodGroup: m.blood_group || 'O+',
+        memberContact: m.phone || tmpl.phone,
+        emergencyContact: m.emergency_phone || tmpl.emergencyContact || tmpl.phone,
+      };
+    }
     try {
       const raw = localStorage.getItem(getExtrasKey(m.id));
       if (!raw) {
         return {
-          issuedDate: defaultDate,
-          bloodGroup: 'O+',
-          memberContact: template.phone,
+          issuedDate: m.joining_date || defaultDate,
+          bloodGroup: m.blood_group || 'O+',
+          memberContact: m.phone || tmpl.phone,
+          emergencyContact: m.emergency_phone || tmpl.emergencyContact || tmpl.phone,
         };
       }
       const parsed = JSON.parse(raw) as Partial<{
         issuedDate: string;
         bloodGroup: string;
         memberContact: string;
+        emergencyContact: string;
       }>;
       return {
         issuedDate: m.joining_date || parsed.issuedDate || defaultDate,
         bloodGroup: m.blood_group || parsed.bloodGroup || 'O+',
-        memberContact: m.phone || parsed.memberContact || template.phone,
+        memberContact: m.phone || parsed.memberContact || tmpl.phone,
+        emergencyContact:
+          m.emergency_phone || parsed.emergencyContact || tmpl.emergencyContact || tmpl.phone,
       };
     } catch {
       return {
         issuedDate: m.joining_date || defaultDate,
         bloodGroup: m.blood_group || 'O+',
-        memberContact: m.phone || template.phone,
+        memberContact: m.phone || tmpl.phone,
+        emergencyContact: m.emergency_phone || tmpl.emergencyContact || tmpl.phone,
       };
     }
   };
 
   const [customIssuedDate, setCustomIssuedDate] = useState(
-    () => loadMemberExtras(member).issuedDate
+    () => loadMemberExtras(member, template).issuedDate
   );
-  const [bloodGroup, setBloodGroup] = useState(() => loadMemberExtras(member).bloodGroup);
+  const [bloodGroup, setBloodGroup] = useState(
+    () => loadMemberExtras(member, template).bloodGroup
+  );
   const [memberContact, setMemberContact] = useState(
-    () => loadMemberExtras(member).memberContact
+    () => loadMemberExtras(member, template).memberContact
+  );
+  const [memberEmergency, setMemberEmergency] = useState(
+    () => loadMemberExtras(member, template).emergencyContact
   );
 
   const [editing, setEditing] = useState(false);
@@ -267,6 +286,9 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
   const [editPhotoFile, setEditPhotoFile] = useState<File | null>(null);
   const [editPhotoPreview, setEditPhotoPreview] = useState<string | null>(member.photo_url);
   const [savingEdit, setSavingEdit] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
 
   const [newDetailLabel, setNewDetailLabel] = useState('');
   const [newDetailValue, setNewDetailValue] = useState('');
@@ -274,6 +296,77 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
   const [downloadingSide, setDownloadingSide] = useState<'front' | 'back' | 'pdf' | null>(null);
   const [downloadedSide, setDownloadedSide] = useState<'front' | 'back' | 'pdf' | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Sync shared ID card template from Supabase site_state so all employees see admin edits immediately
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) return;
+    const client = supabase;
+
+    const loadCloudTemplate = async () => {
+      const { data, error: tErr } = await client
+        .from('site_state')
+        .select('data')
+        .eq('id', SITE_STATE_TEMPLATE_ID)
+        .maybeSingle();
+      if (tErr) return;
+
+      if (!data?.data || typeof data.data !== 'object') {
+        // One-time auto-sync if Admin already customized template locally before cloud sync was added
+        if (canEdit) {
+          try {
+            const rawLocal = localStorage.getItem(TEMPLATE_STORAGE_KEY);
+            if (rawLocal) {
+              const localTmpl = {
+                ...DEFAULT_TEMPLATE,
+                ...(JSON.parse(rawLocal) as Partial<CardTemplate>),
+              };
+              await client.from('site_state').upsert([
+                {
+                  id: SITE_STATE_TEMPLATE_ID,
+                  data: localTmpl,
+                  updated_at: new Date().toISOString(),
+                },
+              ]);
+            }
+          } catch {
+            // Ignore
+          }
+        }
+        return;
+      }
+
+      if (editingRef.current) return;
+      const merged: CardTemplate = {
+        ...DEFAULT_TEMPLATE,
+        ...(data.data as Partial<CardTemplate>),
+      };
+      setTemplate(merged);
+      try {
+        localStorage.setItem(TEMPLATE_STORAGE_KEY, JSON.stringify(merged));
+      } catch {
+        // Ignore storage quota errors
+      }
+    };
+
+    loadCloudTemplate();
+    const channel = client
+      .channel('id-card-template-realtime')
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'site_state',
+          filter: `id=eq.${SITE_STATE_TEMPLATE_ID}`,
+        },
+        loadCloudTemplate
+      )
+      .subscribe();
+
+    return () => {
+      client.removeChannel(channel);
+    };
+  }, []);
 
   useEffect(() => {
     setCurrentMember(member);
@@ -283,10 +376,11 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
     setEditCode(member.member_code);
     setEditPhotoPreview(member.photo_url);
     setEditPhotoFile(null);
-    const extras = loadMemberExtras(member);
+    const extras = loadMemberExtras(member, template);
     setCustomIssuedDate(extras.issuedDate);
     setBloodGroup(extras.bloodGroup);
     setMemberContact(extras.memberContact);
+    setMemberEmergency(extras.emergencyContact);
   }, [
     member.id,
     member.name,
@@ -294,7 +388,13 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
     member.department,
     member.member_code,
     member.photo_url,
+    member.blood_group,
+    member.joining_date,
+    member.phone,
+    member.emergency_phone,
     member.created_at,
+    template.phone,
+    template.emergencyContact,
   ]);
 
   const displayName = editing ? editName : currentMember.name;
@@ -324,11 +424,19 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
   const handleSignaturePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setError(null);
     try {
-      const dataUrl = await fileToDataUrl(file);
-      setTemplate((prev) => ({ ...prev, signatureImage: dataUrl, showSignatory: true }));
+      if (isSupabaseConfigured && supabase) {
+        const ext = file.name.split('.').pop()?.toLowerCase() || 'png';
+        const path = `id-card/signature-${Date.now()}-${crypto.randomUUID()}.${ext}`;
+        const publicUrl = await uploadFileToBucket('public-media', path, file);
+        setTemplate((prev) => ({ ...prev, signatureImage: publicUrl, showSignatory: true }));
+      } else {
+        const dataUrl = await fileToDataUrl(file);
+        setTemplate((prev) => ({ ...prev, signatureImage: dataUrl, showSignatory: true }));
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load signature image.');
+      setError(formatSupabaseError(err, 'Failed to upload signature image.'));
     }
   };
 
@@ -372,6 +480,7 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
 
     setSavingEdit(true);
     setError(null);
+    setSavedNotice(null);
 
     try {
       try {
@@ -382,6 +491,8 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
             issuedDate: customIssuedDate.trim(),
             bloodGroup: bloodGroup.trim() || 'O+',
             memberContact: memberContact.trim() || template.phone,
+            emergencyContact:
+              memberEmergency.trim() || template.emergencyContact || template.phone,
           })
         );
       } catch (storageErr) {
@@ -412,22 +523,33 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
           email: memberEmail ?? undefined,
         });
       } else {
-        const { error: updErr } = await supabase
-          .from('profiles')
-          .update({
-            employee_id: editCode.trim(),
-            full_name: editName.trim(),
-            designation: editDesignation.trim(),
-            department: editDepartment.trim(),
-            blood_group: bloodGroup.trim() || 'O+',
-            joining_date: customIssuedDate.trim(),
-            phone: memberContact.trim(),
-            emergency_phone: template.emergencyContact.trim(),
-            photo_url: nextPhotoUrl,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', currentMember.id);
-        if (updErr) throw updErr;
+        // Persist shared ID Card template to Supabase site_state so all employees see updates
+        const [tmplRes, profRes] = await Promise.all([
+          supabase.from('site_state').upsert([
+            {
+              id: SITE_STATE_TEMPLATE_ID,
+              data: template,
+              updated_at: new Date().toISOString(),
+            },
+          ]),
+          supabase
+            .from('profiles')
+            .update({
+              employee_id: editCode.trim(),
+              full_name: editName.trim(),
+              designation: editDesignation.trim(),
+              department: editDepartment.trim(),
+              blood_group: bloodGroup.trim() || 'O+',
+              joining_date: customIssuedDate.trim(),
+              phone: memberContact.trim(),
+              emergency_phone: memberEmergency.trim() || template.emergencyContact.trim(),
+              photo_url: nextPhotoUrl,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', currentMember.id),
+        ]);
+        if (tmplRes.error) throw tmplRes.error;
+        if (profRes.error) throw profRes.error;
 
         updated = {
           ...currentMember,
@@ -435,6 +557,10 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
           name: editName.trim(),
           designation: editDesignation.trim(),
           department: editDepartment.trim(),
+          blood_group: bloodGroup.trim() || 'O+',
+          joining_date: customIssuedDate.trim(),
+          phone: memberContact.trim(),
+          emergency_phone: memberEmergency.trim() || template.emergencyContact.trim(),
           photo_url: nextPhotoUrl,
           updated_at: new Date().toISOString(),
         };
@@ -444,6 +570,7 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
       setEditPhotoPreview(updated.photo_url);
       setEditPhotoFile(null);
       setEditing(false);
+      setSavedNotice('ID card changes saved & synced to all members.');
       onMemberUpdated?.(updated);
     } catch (err) {
       setError(formatSupabaseError(err, 'Failed to save ID card changes.'));
@@ -523,10 +650,19 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
       {canEdit && (
         <div className="w-full">
           {!editing ? (
-            <div className="flex justify-end">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {savedNotice && (
+                <span className="inline-flex items-center gap-1 rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-1.5 text-xs font-bold text-emerald-700">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  {savedNotice}
+                </span>
+              )}
               <button
                 type="button"
-                onClick={() => setEditing(true)}
+                onClick={() => {
+                  setSavedNotice(null);
+                  setEditing(true);
+                }}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-[#164a75]/30 bg-[#164a75]/5 px-3.5 py-2 text-xs font-bold text-[#164a75] transition hover:bg-[#164a75]/10"
               >
                 <Pencil className="h-3.5 w-3.5" />
@@ -684,10 +820,8 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
                     </label>
                     <input
                       type="text"
-                      value={template.emergencyContact}
-                      onChange={(e) =>
-                        setTemplate({ ...template, emergencyContact: e.target.value })
-                      }
+                      value={memberEmergency}
+                      onChange={(e) => setMemberEmergency(e.target.value)}
                       className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
                     />
                   </div>
@@ -797,6 +931,20 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
                         type="text"
                         value={template.phone}
                         onChange={(e) => setTemplate({ ...template, phone: e.target.value })}
+                        className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-bold text-slate-700">
+                        Default Emergency Hotline (Back Side Template)
+                      </label>
+                      <input
+                        type="text"
+                        value={template.emergencyContact}
+                        onChange={(e) =>
+                          setTemplate({ ...template, emergencyContact: e.target.value })
+                        }
                         className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs"
                       />
                     </div>
@@ -1529,9 +1677,16 @@ export const IdCardPreview: React.FC<IdCardPreviewProps> = ({
                   <div>
                     <p className="text-xs font-extrabold text-[#0F172A]">Emergency Contact:</p>
                     <p className="mt-0.5 text-slate-700">
-                      {template.emergencyContact || template.phone}
+                      {memberEmergency || template.emergencyContact || template.phone}
                     </p>
                   </div>
+
+                  {template.customDetails.map((d) => (
+                    <div key={d.id}>
+                      <p className="text-xs font-extrabold text-[#0F172A]">{d.label}:</p>
+                      <p className="mt-0.5 text-slate-700">{d.value}</p>
+                    </div>
+                  ))}
 
                   {template.showTerms && (
                     <div>

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Bell, Send, Activity, Loader2, CheckCircle2 } from 'lucide-react';
-import { isSupabaseConfigured, supabase } from '../../lib/supabase';
+import { formatSupabaseError, isSupabaseConfigured, supabase } from '../../lib/supabase';
 import { demoStore } from '../../lib/localDemoStore';
 import { useAuth } from '../../context/AuthContext';
 import type { ActivityLogItem, NotificationItem } from '../../types/database';
@@ -14,6 +14,7 @@ export const NotificationsAndLogsTab: React.FC = () => {
   const [type, setType] = useState<NotificationItem['type']>('announcement');
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const loadAll = async () => {
     if (!isSupabaseConfigured || !supabase) {
@@ -58,6 +59,7 @@ export const NotificationsAndLogsTab: React.FC = () => {
     if (!title.trim() || !message.trim()) return;
     setSending(true);
     setSent(false);
+    setError(null);
 
     if (!isSupabaseConfigured || !supabase) {
       demoStore.addNotification({
@@ -75,7 +77,7 @@ export const NotificationsAndLogsTab: React.FC = () => {
         details: `Broadcast: ${title.trim()}`,
       });
     } else {
-      await Promise.all([
+      const [nRes, lRes] = await Promise.all([
         supabase.from('notifications').insert([
           {
             recipient_id: null,
@@ -96,6 +98,11 @@ export const NotificationsAndLogsTab: React.FC = () => {
           },
         ]),
       ]);
+      if (nRes.error || lRes.error) {
+        setError(formatSupabaseError(nRes.error || lRes.error, 'Failed to send notification.'));
+        setSending(false);
+        return;
+      }
     }
 
     setSending(false);
@@ -123,6 +130,11 @@ export const NotificationsAndLogsTab: React.FC = () => {
               </span>
             )}
           </div>
+          {error && (
+            <p className="rounded-xl bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+              {error}
+            </p>
+          )}
 
           <div className="grid gap-3 sm:grid-cols-3">
             <div className="sm:col-span-2">

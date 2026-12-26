@@ -155,22 +155,28 @@ export const MembersTab: React.FC = () => {
           })
           .eq('id', editing.id);
         if (updErr) throw updErr;
+
+        if (portalPassword.trim()) {
+          const { error: pwdErr } = await supabase.rpc('admin_update_member_password_rpc', {
+            p_user_id: editing.id,
+            p_new_password: portalPassword.trim(),
+          });
+          if (pwdErr) throw pwdErr;
+        }
       } else {
-        const { error: insErr } = await supabase.from('profiles').insert([
-          {
-            id: crypto.randomUUID(),
-            full_name: name.trim(),
-            designation: designation.trim(),
-            department,
-            bio: bio.trim() || null,
-            photo_url: photoUrl,
-            email: email.trim() || `${Date.now()}@biopulse.tech`,
-            role: 'member',
-            approval_status: 'approved',
-            is_active: true,
-          },
-        ]);
-        if (insErr) throw insErr;
+        if (!email.trim()) {
+          throw new Error('Member email is required to create a login account.');
+        }
+        const { error: rpcErr } = await supabase.rpc('create_approved_member_rpc', {
+          p_full_name: name.trim(),
+          p_email: email.trim(),
+          p_password: portalPassword.trim() || 'biopulse123',
+          p_designation: designation.trim(),
+          p_department: department,
+          p_bio: bio.trim() || null,
+          p_photo_url: photoUrl,
+        });
+        if (rpcErr) throw rpcErr;
       }
 
       setModalOpen(false);

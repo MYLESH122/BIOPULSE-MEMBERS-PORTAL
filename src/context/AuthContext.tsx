@@ -187,6 +187,37 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, []);
 
+  // Realtime sync of the signed-in user's profile so admin edits to ID card / profile show immediately
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase || !user?.id) return;
+    const client = supabase;
+    const channel = client
+      .channel(`my-profile-realtime-${user.id}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'profiles',
+          filter: `id=eq.${user.id}`,
+        },
+        async () => {
+          try {
+            const { admin, member } = await resolveSupabaseProfiles(user);
+            setAdminProfile(admin);
+            setMemberProfile(member);
+          } catch (err) {
+            console.error('Failed to refresh live profile:', err);
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      client.removeChannel(channel);
+    };
+  }, [user]);
+
   const signIn = async (identifier: string, password: string): Promise<{ error: string | null }> => {
     if (!isSupabaseConfigured || !supabase) {
       const normalized = identifier.trim().toLowerCase();
